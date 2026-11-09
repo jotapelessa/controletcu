@@ -2100,6 +2100,48 @@ app.post("/api/questoes", async (req, res) => {
 // =========================================================================
 // INGESTÃO E SINCRONIZAÇÃO BIDIRECIONAL COM SUPERFLASH TCU (ANDROID)
 // =========================================================================
+function getSuperflashInventoryFilePath(): string {
+  const p1 = path.join(__dirname, "data", "superflash_inventory.json");
+  if (fs.existsSync(p1)) return p1;
+  const p2 = path.join(__dirname, "..", "data", "superflash_inventory.json");
+  if (fs.existsSync(p2)) return p2;
+  return path.join(process.cwd(), "data", "superflash_inventory.json");
+}
+
+function carregarSuperflashInventory(): Record<string, any> {
+  try {
+    const filePath = getSuperflashInventoryFilePath();
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, "utf-8");
+      return JSON.parse(raw);
+    }
+  } catch (err) {
+    console.warn("[SuperFlash] Aviso ao ler superflash_inventory.json:", err);
+  }
+  return {};
+}
+
+function salvarSuperflashInventory(inv: Record<string, any>): void {
+  try {
+    const filePath = getSuperflashInventoryFilePath();
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(inv, null, 2), "utf-8");
+  } catch (err) {
+    console.error("[SuperFlash] Erro ao salvar superflash_inventory.json:", err);
+  }
+}
+
+app.get("/api/superflash/inventory", (_req, res) => {
+  res.setHeader("Cache-Control", "public, max-age=5");
+  const inv = carregarSuperflashInventory();
+  return res.json({
+    success: true,
+    count: Object.keys(inv).length,
+    inventory: inv
+  });
+});
+
 app.post("/api/superflash/sync", async (req, res) => {
   try {
     const {
@@ -2116,10 +2158,11 @@ app.post("/api/superflash/sync", async (req, res) => {
 
     console.log(`[SuperFlash Sync] Recebido de ${deviceId}: ${Array.isArray(inventory) ? inventory.length : 0} matérias no inventário, ${Array.isArray(sessions) ? sessions.length : 0} sessões de estudo.`);
 
-    // 1. Atualizar e mesclar inventário de flashcards em configuracoes.flashcards_inventory
+    // 1. Atualizar e mesclar inventário de flashcards em configuracoes.flashcards_inventory e em disco
+    const diskInventory = carregarSuperflashInventory();
     const prevConf = existing?.configuracoes ? { ...existing.configuracoes } : {};
     const prevInventory = prevConf.flashcards_inventory || {};
-    const mergedInventory = { ...prevInventory };
+    const mergedInventory = { ...diskInventory, ...prevInventory };
 
     if (Array.isArray(inventory) && inventory.length > 0) {
       inventory.forEach((item: any) => {
@@ -2130,17 +2173,18 @@ app.post("/api/superflash/sync", async (req, res) => {
             materiaId: canonicalId,
             materiaNome: item.materiaNome || item.materiaId,
             sigla: item.sigla || "",
-            totalCards: Number(item.totalCards) || 0,
-            totalTopicosL2: Number(item.totalTopicosL2) || 0,
-            totalSubtopicosL3: Number(item.totalSubtopicosL3) || 0,
+            totalCards: Number(item.totalCards) || mergedInventory[canonicalId]?.totalCards || 0,
+            totalTopicosL2: Number(item.totalTopicosL2) || 1,
+            totalSubtopicosL3: Number(item.totalSubtopicosL3) || (Array.isArray(item.topicosL3) ? item.topicosL3.length : (mergedInventory[canonicalId]?.totalSubtopicosL3 || 0)),
             cardsDominados: Number(item.cardsDominados) || 0,
             estabilidadeMediaDias: Number(item.estabilidadeMediaDias) || 0,
             dificuldadeMedia: Number(item.dificuldadeMedia) || 0,
-            topicosL3: Array.isArray(item.topicosL3) ? item.topicosL3 : (mergedInventory[canonicalId]?.topicosL3 || []),
+            topicosL3: Array.isArray(item.topicosL3) && item.topicosL3.length > 0 ? item.topicosL3 : (mergedInventory[canonicalId]?.topicosL3 || []),
             updatedAt: nowMs
           };
         }
       });
+      salvarSuperflashInventory(mergedInventory);
     }
 
     // 2. Processar e desduplicar sessões de estudo

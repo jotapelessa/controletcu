@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "TCU Auditor - Integrador QConcursos",
+  "version": "1.9.0",
+  "description": "Monitora e raspa resoluções de questões do QConcursos e sincroniza em tempo real com tcu.local e Supabase, mapeando para as aulas do Estratégia.",
+  "icons": {
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "tcu-auditor-qconcursos@tcu.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "storage",
+    "notifications",
+    "activeTab",
+    "tabs"
+  ],
+  "host_permissions": [
+    "*://*.qconcursos.com/*",
+    "http://tcu.local/*",
+    "http://192.168.1.247/*",
+    "http://192.168.1.247:3000/*",
+    "http://100.93.129.91:3000/*",
+    "http://localhost:3000/*",
+    "http://localhost:3001/*",
+    "http://127.0.0.1:3000/*",
+    "http://127.0.0.1:3001/*",
+    "*://*.supabase.co/*"
+  ],
+  "background": {
+    "service_worker": "background/background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.qconcursos.com/*"
+      ],
+      "js": [
+        "utils/syllabus-data.js",
+        "utils/matcher.js",
+        "content/qconcursos-observer.js"
+      ],
+      "css": [
+        "content/styles.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "48": "icons/icon-48.png"
+    },
+    "default_title": "TCU Auditor - QConcursos Sync v1.5.0"
+  }
+}

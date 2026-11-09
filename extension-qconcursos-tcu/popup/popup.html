@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>TCU Auditor - Integrador QConcursos</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup-wrapper">
+    <!-- Header com Logo, Versão e Status -->
+    <header class="popup-header">
+      <div class="brand">
+        <span class="brand-badge">⚖️</span>
+        <div>
+          <div class="brand-title">
+            TCU Auditor
+            <span class="version-tag" id="ext-version">v1.9.0</span>
+          </div>
+          <div class="brand-sub">Sincronizador QConcursos</div>
+        </div>
+      </div>
+      <div class="status-indicator">
+        <span id="connection-status" class="status-pill status-connected">Online</span>
+      </div>
+    </header>
+
+    <!-- Barra de Navegação por Abas -->
+    <nav class="tabs-nav">
+      <button class="tab-btn active" data-tab="tab-dashboard">📊 Painel</button>
+      <button class="tab-btn" data-tab="tab-materias">📚 Por Matéria</button>
+      <button class="tab-btn" data-tab="tab-historico">📝 Histórico</button>
+      <button class="tab-btn" data-tab="tab-config">⚙️ Configurações</button>
+    </nav>
+
+    <!-- Conteúdo das Abas -->
+    <main class="tabs-content">
+      <!-- ABA 1: PAINEL GERAL -->
+      <section id="tab-dashboard" class="tab-pane active">
+        <!-- Métricas Rápidas -->
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="metric-val" id="total-resolvidas">0</span>
+            <span class="metric-lbl">Resolvidas</span>
+          </div>
+          <div class="metric-card metric-green">
+            <span class="metric-val text-green" id="total-acertos">0</span>
+            <span class="metric-lbl">Acertos</span>
+          </div>
+          <div class="metric-card metric-red">
+            <span class="metric-val text-red" id="total-erros">0</span>
+            <span class="metric-lbl">Erros</span>
+          </div>
+          <div class="metric-card metric-blue">
+            <span class="metric-val text-blue" id="taxa-acerto">0%</span>
+            <span class="metric-lbl">Assertividade</span>
+          </div>
+        </div>
+
+        <!-- Barra de Aproveitamento -->
+        <div class="progress-box">
+          <div class="progress-header">
+            <span>Aproveitamento da Sessão</span>
+            <span id="progress-percentage-lbl">0%</span>
+          </div>
+          <div class="progress-bar-bg">
+            <div class="progress-bar-fill" id="progress-bar-fill" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <!-- Botão Destaque do Element Picker -->
+        <div class="picker-callout">
+          <button id="btn-popup-picker" class="btn btn-picker w-full">🎯 Ativar Inspetor na Página (Estilo AdBlock)</button>
+        </div>
+
+        <!-- Ações Rápidas -->
+        <div class="action-buttons">
+          <button id="btn-teste" class="btn btn-action">🧪 Simular Questão</button>
+          <a href="http://tcu.local/material" target="_blank" class="btn btn-primary">Abrir TCU Material ↗</a>
+        </div>
+
+        <!-- Última Sincronização -->
+        <div class="last-sync-card" id="dashboard-last-sync-card">
+          <div class="card-title">Última Questão Registrada</div>
+          <div class="card-body-empty" id="dashboard-last-empty">Nenhuma questão resolvida ainda.</div>
+          <div class="card-body-filled hidden" id="dashboard-last-filled">
+            <div class="last-q-header">
+              <span class="badge-code" id="dash-last-code">Q000000</span>
+              <span class="badge-status-pill" id="dash-last-status">ACERTO</span>
+              <span class="dash-channel" id="dash-last-channel">Sincronizado</span>
+            </div>
+            <div class="dash-last-title" id="dash-last-title">Direito Constitucional</div>
+            <div class="dash-last-aula" id="dash-last-aula">Aula 03 - Direitos Individuais</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ABA 2: DESEMPENHO POR MATÉRIA -->
+      <section id="tab-materias" class="tab-pane">
+        <div class="section-desc">Estatísticas detalhadas agrupadas por disciplina:</div>
+        <div class="materias-list" id="materias-list">
+          <div class="empty-state">Nenhum dado por matéria disponível.</div>
+        </div>
+      </section>
+
+      <!-- ABA 3: HISTÓRICO DE QUESTÕES -->
+      <section id="tab-historico" class="tab-pane">
+        <div class="filter-bar">
+          <button class="filter-pill active" data-filter="todos">Todas (<span id="count-todos">0</span>)</button>
+          <button class="filter-pill" data-filter="acerto">Acertos (<span id="count-acertos">0</span>)</button>
+          <button class="filter-pill" data-filter="erro">Erros (<span id="count-erros">0</span>)</button>
+          <button class="btn-clear" id="btn-limpar-historico" title="Limpar histórico da sessão">🗑️</button>
+        </div>
+        <div class="recent-list" id="history-list">
+          <div class="empty-state">Nenhuma questão resolvida nesta sessão.</div>
+        </div>
+      </section>
+
+      <!-- ABA 4: CONFIGURAÇÕES & ELEMENT PICKER -->
+      <section id="tab-config" class="tab-pane">
+        <div class="config-group">
+          <label class="config-label" for="endpoint-input">Servidor Ubuntu TCU (IP / Host):</label>
+          <input type="text" id="endpoint-input" class="config-input" value="http://tcu.local/api/questoes">
+          <span class="config-hint">Servidor Ubuntu em 192.168.1.247</span>
+        </div>
+
+        <div class="config-group">
+          <label class="config-label" for="supabase-url-input">URL do Supabase:</label>
+          <input type="text" id="supabase-url-input" class="config-input" value="https://qfbfpksjdeibvviyserh.supabase.co">
+        </div>
+
+        <div class="config-group">
+          <label class="config-label" for="supabase-key-input">Supabase Anon Key:</label>
+          <input type="password" id="supabase-key-input" class="config-input" value="sb_publishable_pLWalVz1aHnZwTc8ND_EWg_ydzk2bBI">
+        </div>
+
+        <button id="btn-salvar-config" class="btn btn-primary w-full">Salvar Configurações</button>
+
+        <div class="config-info-box" style="margin-top: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <strong>🎯 Seletores Calibrados (Element Picker):</strong>
+            <button id="btn-reset-seletores" style="background: #ef4444; color: white; border: none; padding: 2px 6px; border-radius: 4px; font-size: 10px; cursor: pointer;">Redefinir</button>
+          </div>
+          <div id="custom-selectors-report" style="font-size: 11px; color: #cbd5e1; margin-top: 6px; line-height: 1.5;">
+            Carregando seletores...
+          </div>
+        </div>
+
+        <div class="config-info-box">
+          <div><strong>Versão da Extensão:</strong> v1.9.0 (Seletores Tailwind Nativos)</div>
+          <div><strong>Servidor TCU:</strong> http://tcu.local (192.168.1.247)</div>
+          <div><strong>Extensão ID:</strong> tcu-auditor-qconcursos@tcu.local</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

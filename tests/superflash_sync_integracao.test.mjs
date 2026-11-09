@@ -43,10 +43,18 @@ console.log('\n3. Validando colunas e cálculos em EstatisticasDesempenho.tsx...
 const estatisticasCode = fs.readFileSync(path.join(ROOT, 'src/components/EstatisticasDesempenho.tsx'), 'utf-8');
 assert.ok(
   estatisticasCode.includes('Total Flashcards') &&
-  estatisticasCode.includes('Tópicos (L2)') &&
+  (estatisticasCode.includes('Tópicos (L3)') || estatisticasCode.includes('Tópicos (L2)')) &&
   estatisticasCode.includes('Cards Estudados') &&
   estatisticasCode.includes('Estabilidade FSRS'),
-  'Tabela de Estatísticas deve exibir Total Flashcards, Tópicos L2, Cards Estudados e Estabilidade FSRS'
+  'Tabela de Estatísticas deve exibir Total Flashcards, Tópicos L3/L2, Cards Estudados e Estabilidade FSRS'
+);
+assert.ok(
+  estatisticasCode.includes('Detalhes L3') || estatisticasCode.includes('topicosL3'),
+  'Deve conter suporte a detalhamento de subtópicos L3'
+);
+assert.ok(
+  estatisticasCode.includes('subAba === \'qconcursos\''),
+  'Deve conter a 4ª sub-aba do QConcursos'
 );
 assert.ok(
   estatisticasCode.includes('totalCardsBaralhoGlobal') && estatisticasCode.includes('totalTopicosL2Global'),

@@ -29,7 +29,8 @@ import {
   TrendingDown,
   Compass,
   Database,
-  ExternalLink
+  ExternalLink,
+  Trash2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -102,8 +103,62 @@ export default function EstatisticasDesempenho({
       } catch {}
     };
     window.addEventListener('superflash_inventory_updated', handler);
+
+    // Carrega inventário canônico e consolidado do servidor tcu.local ao montar
+    fetch('/api/superflash/inventory', { cache: 'no-store' })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (data && data.inventory && Object.keys(data.inventory).length > 0) {
+          setSuperflashInventory(prev => ({ ...prev, ...data.inventory }));
+          try {
+            localStorage.setItem('superflash_inventory', JSON.stringify(data.inventory));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+
     return () => window.removeEventListener('superflash_inventory_updated', handler);
   }, []);
+
+  // Modal de Detalhes dos Subtópicos L3 da Matéria
+  const [materiaDetalhesModal, setMateriaDetalhesModal] = useState<any | null>(null);
+  const [modalResetFlashcardsAberto, setModalResetFlashcardsAberto] = useState(false);
+  const [resetandoFlashcards, setResetandoFlashcards] = useState(false);
+
+  const executarResetFlashcards = async () => {
+    setResetandoFlashcards(true);
+    try {
+      const endpoints = ['/api/superflash/reset-sessions', 'http://192.168.1.247:3000/api/superflash/reset-sessions'];
+      for (const ep of endpoints) {
+        try {
+          await fetch(ep, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ userId: 'default' })
+          });
+          break;
+        } catch {}
+      }
+      if (typeof window !== 'undefined') {
+        const histRaw = localStorage.getItem('superestrategico_historico');
+        if (histRaw) {
+          try {
+            const histList = JSON.parse(histRaw);
+            const filtrado = histList.filter((h: any) => h.tipo !== 'Flashcards');
+            localStorage.setItem('superestrategico_historico', JSON.stringify(filtrado));
+          } catch {}
+        }
+        window.dispatchEvent(new Event('superflash_inventory_updated'));
+        window.dispatchEvent(new CustomEvent('superestrategico_historico_updated'));
+      }
+      setModalResetFlashcardsAberto(false);
+      window.location.reload();
+    } catch (err) {
+      console.error('Erro ao resetar flashcards:', err);
+    } finally {
+      setResetandoFlashcards(false);
+    }
+  };
 
   // Ritmo semanal de aulas para projeção sincronizado (padrão: 284 aulas/semana)
   const [ritmoAulasSemana, setRitmoAulasSemana] = useState<number>(() => {
@@ -455,13 +510,21 @@ export default function EstatisticasDesempenho({
       const taxa = dados.totalQ > 0 ? Math.round((dados.acertos / dados.totalQ) * 100) : 0;
       
       // Dados do inventário do SuperFlash TCU
-      const inv = (Array.isArray(rawInventory)
-        ? rawInventory.find((x: any) => x && (x.materiaId === mat.id || x.sigla === mat.sigla))
-        : (rawInventory && typeof rawInventory === 'object' ? (rawInventory[mat.id] || rawInventory[mat.sigla] || rawInventory[mat.sigla?.toLowerCase()]) : {})) || {};
+      let inv: any = {};
+      if (Array.isArray(rawInventory)) {
+        inv = rawInventory.find((x: any) => x && (x.materiaId === mat.id || x.sigla === mat.sigla || casarMateriaLog(mat, x.materiaId))) || {};
+      } else if (rawInventory && typeof rawInventory === 'object') {
+        inv = rawInventory[mat.id] || 
+              rawInventory[mat.sigla] || 
+              rawInventory[mat.sigla?.toLowerCase()] || 
+              rawInventory[mat.nome] ||
+              Object.values(rawInventory).find((x: any) => x && (x.materiaId === mat.id || x.sigla === mat.sigla || casarMateriaLog(mat, x.materiaId))) || 
+              {};
+      }
 
       const totalCards = Number(inv?.totalCards) || (dados.totalQ > 0 ? Math.max(dados.totalQ, 100) : 0);
-      const totalTopicos = Number(inv?.totalSubtopicosL3 || (Array.isArray(inv?.topicosL3) ? inv.topicosL3.length : 0) || inv?.totalTopicosL2) || (dados.topicosSet.size > 0 ? dados.topicosSet.size : 0);
       const topicosL3 = Array.isArray(inv?.topicosL3) ? inv.topicosL3 : [];
+      const totalTopicos = Number(inv?.totalSubtopicosL3 || topicosL3.length || inv?.totalTopicosL2) || (dados.topicosSet.size > 0 ? dados.topicosSet.size : 0);
       const estabilidadeFSRS = inv?.estabilidadeMediaDias 
         ? `${Number(inv.estabilidadeMediaDias).toFixed(1)}d`
         : (dados.sessoes > 0 ? `${(Math.min(30, 2 + dados.sessoes * 1.5)).toFixed(1)}d` : '—');
@@ -1507,10 +1570,10 @@ export default function EstatisticasDesempenho({
             </div>
           </div>
 
-          {/* BANNER DO APP PROPRIO GEMINI */}
-          <div className="bg-gradient-to-r from-[#0F172A] to-[#1E293B] border border-[#C5A059]/40 rounded-xl p-5 shadow-xl flex flex-col sm:flex-row items-center justify-between gap-4">
+          {/* BANNER DO APP PROPRIO GEMINI & RESET DE TESTES */}
+          <div className="bg-gradient-to-r from-[#0F172A] to-[#1E293B] border border-[#C5A059]/40 rounded-xl p-5 shadow-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="p-3 bg-[#C5A059]/10 border border-[#C5A059]/30 text-[#C5A059] rounded-lg">
+              <div className="p-3 bg-[#C5A059]/10 border border-[#C5A059]/30 text-[#C5A059] rounded-lg shrink-0">
                 <Sparkles size={24} />
               </div>
               <div>
@@ -1519,6 +1582,16 @@ export default function EstatisticasDesempenho({
                   Telemetria conectada diretamente ao seu aplicativo mobile nativo. As métricas de repetição espaçada alimentam as estatísticas do painel e o diagnóstico tático do Mentor IA Gemini.
                 </p>
               </div>
+            </div>
+            <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+              <button
+                onClick={() => setModalResetFlashcardsAberto(true)}
+                className="px-3.5 py-2 bg-rose-950/60 hover:bg-rose-900 border border-rose-500/40 text-rose-300 hover:text-white rounded-lg text-xs font-mono font-bold flex items-center gap-2 transition-all cursor-pointer shadow-sm active:scale-95"
+                title="Zerar sessões de teste para reiniciar estudos reais com acertos e erros limpos"
+              >
+                <Trash2 size={14} className="text-rose-400" />
+                <span>Resetar Histórico de Teste</span>
+              </button>
             </div>
           </div>
 
@@ -1581,30 +1654,20 @@ export default function EstatisticasDesempenho({
                     </div>
 
                     {temL3 && (
-                      <div className="pt-1">
+                      <div className="pt-1 flex gap-2">
                         <button
                           onClick={() => toggleTopicosFlashcards(item.materia.id)}
-                          className="w-full py-1.5 px-3 bg-[#1E293B]/60 hover:bg-[#1E293B] border border-[#334155]/60 rounded-lg text-[10px] font-mono text-[#38BDF8] flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                          className="flex-1 py-1.5 px-2 bg-[#1E293B]/60 hover:bg-[#1E293B] border border-[#334155]/60 rounded-lg text-[10px] font-mono text-[#38BDF8] flex items-center justify-center gap-1 cursor-pointer transition-colors"
                         >
-                          {aberto ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                          {aberto ? 'Ocultar Detalhes dos Tópicos (L3)' : `Ver Detalhes dos ${item.totalTopicos} Tópicos (L3)`}
+                          {aberto ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          {aberto ? 'Fechar L3' : `Expandir L3 (${item.totalTopicos})`}
                         </button>
-
-                        {aberto && (
-                          <div className="mt-2 space-y-1.5 p-2 bg-[#080A0E] rounded-lg border border-[#1E293B]/80 font-mono text-[10px]">
-                            {item.topicosL3.map((top, idx) => (
-                              <div key={`${item.materia.id}-m-l3-${idx}`} className="flex items-center justify-between py-1 border-b border-[#1E293B]/40 last:border-0">
-                                <span className="text-[#E2E8F0] font-sans truncate mr-2 flex-1">{top?.topicoL3 || 'Subtópico'}</span>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <span className="text-[#38BDF8] font-bold">{top?.totalCards ?? 0} cards</span>
-                                  {(top?.retentionRate ?? 0) > 0 && (
-                                    <span className="text-emerald-400 font-bold">({top.retentionRate}%)</span>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
+                        <button
+                          onClick={() => setMateriaDetalhesModal(item)}
+                          className="py-1.5 px-3 bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/40 rounded-lg text-[10px] font-mono font-bold text-[#38BDF8] flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <Layers size={13} /> Detalhes
+                        </button>
                       </div>
                     )}
                   </div>
@@ -1619,7 +1682,7 @@ export default function EstatisticasDesempenho({
                 <span>↔️ Deslize para ver todas as colunas</span>
                 <span className="text-[#C5A059] font-bold">Domínio ➔</span>
               </div>
-              <table className="w-full min-w-[760px] text-left text-xs">
+              <table className="w-full min-w-[850px] text-left text-xs">
                 <thead className="bg-[#0C0E12] text-[#94A3B8] uppercase font-mono text-[10px] border-b border-[#1E293B]">
                   <tr>
                     <th className="py-3 px-4">Matéria</th>
@@ -1630,7 +1693,8 @@ export default function EstatisticasDesempenho({
                     <th className="py-3 px-3 text-center">Horas</th>
                     <th className="py-3 px-3 text-center">Taxa Acerto</th>
                     <th className="py-3 px-3 text-center">Estabilidade FSRS</th>
-                    <th className="py-3 px-4 text-center">Nível de Domínio Estimado</th>
+                    <th className="py-3 px-3 text-center">Nível de Domínio</th>
+                    <th className="py-3 px-4 text-center">Ações</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#1E293B]/60 font-mono">
@@ -1655,20 +1719,12 @@ export default function EstatisticasDesempenho({
                                 {item.materia.sigla}
                               </span>
                               <span className="truncate">{item.materia.nome}</span>
-                              {temL3 && (
-                                <button
-                                  onClick={() => toggleTopicosFlashcards(item.materia.id)}
-                                  className="ml-auto text-[10px] text-[#38BDF8] hover:underline cursor-pointer font-mono"
-                                >
-                                  {aberto ? 'Fechar L3' : `+ Detalhes L3 (${item.totalTopicos})`}
-                                </button>
-                              )}
                             </div>
                           </td>
                           <td className="py-3 px-3 text-center text-white font-bold">
                             {item.totalCards > 0 ? item.totalCards.toLocaleString('pt-BR') : '—'}
                           </td>
-                          <td className="py-3 px-3 text-center text-[#38BDF8]">
+                          <td className="py-3 px-3 text-center text-[#38BDF8] font-bold">
                             {item.totalTopicos > 0 ? item.totalTopicos : '—'}
                           </td>
                           <td className="py-3 px-3 text-center text-purple-300 font-bold">
@@ -1682,17 +1738,31 @@ export default function EstatisticasDesempenho({
                           <td className="py-3 px-3 text-center text-[#C5A059] font-bold">
                             {item.estabilidadeFSRS}
                           </td>
-                          <td className="py-3 px-4 text-center">
+                          <td className="py-3 px-3 text-center">
                             <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold border ${item.badgeBg} ${item.corDominio}`}>
                               {item.nivelDominio}
                             </span>
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            {temL3 ? (
+                              <button
+                                onClick={() => setMateriaDetalhesModal(item)}
+                                className="px-2.5 py-1.5 bg-[#1E293B] hover:bg-[#38BDF8]/20 text-[#38BDF8] hover:text-white border border-[#38BDF8]/40 rounded-lg text-[11px] font-mono font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shadow-sm active:scale-95"
+                                title="Abrir painel detalhado de subtópicos L3"
+                              >
+                                <Layers size={13} />
+                                <span>Detalhes L3 ({item.totalTopicos})</span>
+                              </button>
+                            ) : (
+                              <span className="text-[#64748B] text-[10px]">—</span>
+                            )}
                           </td>
                         </tr>
 
                         {/* ACCORDION DE SUBTÓPICOS L3 DA DISCIPLINA */}
                         {aberto && temL3 && (
                           <tr className="bg-[#080A0E]">
-                            <td colSpan={9} className="p-4 border-b border-[#1E293B]">
+                            <td colSpan={10} className="p-4 border-b border-[#1E293B]">
                               <div className="space-y-2">
                                 <div className="flex items-center justify-between text-xs font-mono text-[#94A3B8] border-b border-[#1E293B]/80 pb-2">
                                   <span className="font-bold text-[#38BDF8] flex items-center gap-1.5">
@@ -2092,6 +2162,140 @@ export default function EstatisticasDesempenho({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE DETALHES DE SUBTÓPICOS L3 */}
+      {materiaDetalhesModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-[#0F172A] border border-[#C5A059]/40 w-full max-w-2xl rounded-2xl p-5 sm:p-6 shadow-2xl space-y-4 max-h-[90vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3 border-b border-[#1E293B] pb-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <span className="px-2 py-1 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-xs font-bold">
+                  {materiaDetalhesModal.materia.sigla}
+                </span>
+                <div>
+                  <h3 className="text-base sm:text-lg font-bold text-white font-display">
+                    {materiaDetalhesModal.materia.nome}
+                  </h3>
+                  <p className="text-xs text-[#94A3B8] font-mono mt-0.5">
+                    {materiaDetalhesModal.totalCards.toLocaleString('pt-BR')} Flashcards • {materiaDetalhesModal.totalTopicos} Subtópicos (L3)
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setMateriaDetalhesModal(null)}
+                className="p-1.5 text-[#94A3B8] hover:text-white hover:bg-[#1E293B] rounded-lg transition-colors cursor-pointer"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {/* RESUMO RÁPIDO NO TOPO DO MODAL */}
+            <div className="grid grid-cols-3 gap-2 text-center font-mono text-xs shrink-0">
+              <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 rounded-lg">
+                <span className="text-[10px] text-[#94A3B8] block uppercase">Cards Totais</span>
+                <strong className="text-white text-sm">{materiaDetalhesModal.totalCards.toLocaleString('pt-BR')}</strong>
+              </div>
+              <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 rounded-lg">
+                <span className="text-[10px] text-[#94A3B8] block uppercase">Retenção Estimada</span>
+                <strong className="text-emerald-400 text-sm font-bold">
+                  {materiaDetalhesModal.totalQ > 0 ? `${materiaDetalhesModal.taxa}%` : '—'}
+                </strong>
+              </div>
+              <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 rounded-lg">
+                <span className="text-[10px] text-[#94A3B8] block uppercase">Estabilidade FSRS</span>
+                <strong className="text-[#C5A059] text-sm font-bold">{materiaDetalhesModal.estabilidadeFSRS}</strong>
+              </div>
+            </div>
+
+            {/* LISTA ROLÁVEL DE SUBTÓPICOS L3 */}
+            <div className="overflow-y-auto space-y-2 pr-1 divide-y divide-[#1E293B]/60 flex-1 font-mono text-xs">
+              {materiaDetalhesModal.topicosL3 && materiaDetalhesModal.topicosL3.length > 0 ? (
+                materiaDetalhesModal.topicosL3.map((top: any, idx: number) => (
+                  <div key={`modal-l3-${idx}`} className="pt-2.5 first:pt-0 pb-2 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-white font-sans text-xs font-semibold flex-1">
+                        {top?.topicoL3 || `Subtópico ${idx + 1}`}
+                      </span>
+                      <span className="px-2 py-0.5 bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/30 rounded font-bold text-[11px] shrink-0">
+                        {top?.totalCards ?? 0} cards
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-[#94A3B8] bg-[#0C0E12]/80 px-2.5 py-1.5 rounded border border-[#1E293B]/40">
+                      <span>A Revisar: <strong className={(top?.dueCards ?? 0) > 0 ? 'text-amber-400' : 'text-slate-400'}>{top?.dueCards ?? 0}</strong></span>
+                      <span>Dominados: <strong className="text-purple-300">{top?.cardsDominados ?? 0}</strong></span>
+                      <span>Retenção: <strong className={(top?.retentionRate ?? 0) >= 80 ? 'text-emerald-400' : 'text-amber-400'}>{(top?.retentionRate ?? 0) > 0 ? `${top.retentionRate}%` : '—'}</strong></span>
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="p-8 text-center text-[#64748B] font-sans text-xs">
+                  Nenhum subtópico detalhado recebido ainda para esta disciplina.
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-[#1E293B] flex justify-end shrink-0">
+              <button
+                onClick={() => setMateriaDetalhesModal(null)}
+                className="px-5 py-2 bg-[#1E293B] hover:bg-[#334155] text-white rounded-lg text-xs font-bold uppercase transition-colors cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE RESET DE SESSÕES DE FLASHCARDS */}
+      {modalResetFlashcardsAberto && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-[#0F172A] border border-rose-500/40 w-full max-w-md rounded-2xl p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3 text-rose-400 border-b border-[#1E293B] pb-3">
+              <div className="p-2.5 bg-rose-950/60 border border-rose-500/40 rounded-xl">
+                <Trash2 size={22} />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-white">Resetar Histórico de Flashcards</h3>
+                <p className="text-xs text-[#94A3B8]">Zerar sessões de teste para reiniciar estudos reais</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-[#CBD5E1] leading-relaxed">
+              Deseja resetar todas as sessões e resoluções de <strong>Flashcards</strong> gravadas até agora?
+            </p>
+            <div className="p-3 bg-amber-950/30 border border-amber-500/30 rounded-lg text-xs text-amber-300 space-y-1">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle size={14} /> O que acontece:
+              </p>
+              <ul className="list-disc list-inside space-y-0.5 text-[11px] text-[#E2E8F0]">
+                <li>As sessões de teste serão excluídas.</li>
+                <li>Os cartões acertados/errados em testes voltarão ao estado virgem.</li>
+                <li><strong>O inventário de 995 cards em AFO e todas as matérias será 100% mantido!</strong></li>
+              </ul>
+            </div>
+
+            <div className="pt-3 flex items-center justify-end gap-3 border-t border-[#1E293B]">
+              <button
+                type="button"
+                onClick={() => setModalResetFlashcardsAberto(false)}
+                disabled={resetandoFlashcards}
+                className="px-4 py-2 bg-[#1E293B] hover:bg-[#283548] text-[#94A3B8] rounded-lg text-xs font-bold uppercase transition-colors cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={executarResetFlashcards}
+                disabled={resetandoFlashcards}
+                className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-mono font-bold uppercase transition-colors flex items-center gap-2 cursor-pointer shadow-md disabled:opacity-50"
+              >
+                <Trash2 size={14} />
+                <span>{resetandoFlashcards ? 'Resetando...' : 'Confirmar Reset'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

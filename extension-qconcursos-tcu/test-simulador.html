@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Simulador de Questão QConcursos</title>
+  <link rel="stylesheet" href="content/styles.css">
+  <style>
+    body { font-family: sans-serif; background: #f1f5f9; padding: 30px; }
+    .q-question { background: #fff; padding: 20px; border-radius: 8px; max-width: 700px; margin: 0 auto; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+    .btn { background: #2563eb; color: #fff; padding: 10px 16px; border: none; border-radius: 6px; cursor: pointer; margin-top: 15px; }
+    .feedback { margin-top: 15px; padding: 12px; border-radius: 6px; display: none; }
+    .correct { background: #dcfce7; color: #166534; display: block; }
+  </style>
+</head>
+<body>
+  <div class="q-question" data-question-id="Q999888">
+    <div class="q-breadcrumb">
+      <a href="#">Direito Constitucional</a> &gt; <a href="#">Artigo 5º - Direitos Individuais</a>
+    </div>
+    <h3>Questão Q999888 - FGV (2024)</h3>
+    <p>Todos são iguais perante a lei, sem distinção de qualquer natureza, garantindo-se aos brasileiros e aos estrangeiros residentes no País a inviolabilidade do direito à vida...</p>
+    <label><input type="radio" name="opt" checked> Certo</label><br>
+    <label><input type="radio" name="opt"> Errado</label><br>
+    <button id="btn-responder" class="btn">Responder</button>
+    <div id="feedback-box" class="feedback">Parabéns, você acertou!</div>
+  </div>
+
+  <script>
+    document.getElementById('btn-responder').addEventListener('click', () => {
+      document.getElementById('feedback-box').className = 'feedback correct';
+    });
+  </script>
+</body>
+</html>
