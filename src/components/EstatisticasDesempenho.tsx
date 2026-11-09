@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, Fragment } from 'react';
 import { Materia, Aula, LogSessao, StatusAula, Simulado, RedacaoCorrigida } from '../types';
 import { calcularMetricasConsolidadas } from '../utils/metricasConsolidadas';
 import { getHojeBrasiliaStr } from '../utils/dateUtils';
@@ -27,7 +27,9 @@ import {
   Flame,
   ArrowUpRight,
   TrendingDown,
-  Compass
+  Compass,
+  Database,
+  ExternalLink
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -50,8 +52,8 @@ export default function EstatisticasDesempenho({
   onAdicionarLog,
   onSalvarMaterias
 }: EstatisticasProps) {
-  // Sub-abas ativas: questoes | aulas | flashcards
-  const [subAba, setSubAba] = useState<'questoes' | 'aulas' | 'flashcards'>('questoes');
+  // Sub-abas ativas: questoes | aulas | flashcards | qconcursos
+  const [subAba, setSubAba] = useState<'questoes' | 'aulas' | 'flashcards' | 'qconcursos'>('questoes');
 
   // Filtros e pesquisa
   const [busca, setBusca] = useState('');
@@ -62,6 +64,15 @@ export default function EstatisticasDesempenho({
   });
   // Controle de expansão de tópicos por aula (ACH-F15-01)
   const [aulasAbertasTopicos, setAulasAbertasTopicos] = useState<{ [aulaId: string]: boolean }>({});
+
+  // Controle de expansão de tópicos L3 na tabela de flashcards
+  const [materiasAbertasFlashcards, setMateriasAbertasFlashcards] = useState<{ [id: string]: boolean }>({});
+  const toggleTopicosFlashcards = (matId: string) => {
+    setMateriasAbertasFlashcards(prev => ({
+      ...prev,
+      [matId]: !prev[matId]
+    }));
+  };
 
   const toggleTopicosAula = (aulaId: string) => {
     setAulasAbertasTopicos(prev => ({
@@ -445,12 +456,13 @@ export default function EstatisticasDesempenho({
       
       // Dados do inventário do SuperFlash TCU
       const inv = (Array.isArray(rawInventory)
-        ? rawInventory.find((x: any) => x.materiaId === mat.id || x.sigla === mat.sigla)
-        : (rawInventory[mat.id] || rawInventory[mat.sigla] || rawInventory[mat.sigla?.toLowerCase()])) || {};
+        ? rawInventory.find((x: any) => x && (x.materiaId === mat.id || x.sigla === mat.sigla))
+        : (rawInventory && typeof rawInventory === 'object' ? (rawInventory[mat.id] || rawInventory[mat.sigla] || rawInventory[mat.sigla?.toLowerCase()]) : {})) || {};
 
-      const totalCards = Number(inv.totalCards) || (dados.totalQ > 0 ? Math.max(dados.totalQ, 100) : 0);
-      const totalTopicos = Number(inv.totalSubtopicosL3 || inv.totalTopicosL2) || (dados.topicosSet.size > 0 ? dados.topicosSet.size : (mat.aulas?.length || 0));
-      const estabilidadeFSRS = inv.estabilidadeMediaDias 
+      const totalCards = Number(inv?.totalCards) || (dados.totalQ > 0 ? Math.max(dados.totalQ, 100) : 0);
+      const totalTopicos = Number(inv?.totalSubtopicosL3 || (Array.isArray(inv?.topicosL3) ? inv.topicosL3.length : 0) || inv?.totalTopicosL2) || (dados.topicosSet.size > 0 ? dados.topicosSet.size : 0);
+      const topicosL3 = Array.isArray(inv?.topicosL3) ? inv.topicosL3 : [];
+      const estabilidadeFSRS = inv?.estabilidadeMediaDias 
         ? `${Number(inv.estabilidadeMediaDias).toFixed(1)}d`
         : (dados.sessoes > 0 ? `${(Math.min(30, 2 + dados.sessoes * 1.5)).toFixed(1)}d` : '—');
 
@@ -489,6 +501,7 @@ export default function EstatisticasDesempenho({
         totalQ: dados.totalQ,
         totalCards,
         totalTopicos,
+        topicosL3,
         estabilidadeFSRS,
         nivelDominio,
         corDominio,
@@ -506,6 +519,89 @@ export default function EstatisticasDesempenho({
       porMateria
     };
   }, [materias, historico, superflashInventory]);
+
+  // =========================================================================
+  // 3.1 CÁLCULO ESPECÍFICO DO QCONCURSOS (EXTENSÃO CHROME)
+  // =========================================================================
+  const estatisticasQConcursos = useMemo(() => {
+    const logsQc = (historico || []).filter(l => 
+      l && l.tipo === 'Questões' && (
+        String(l.id || '').startsWith('qc_') || 
+        String(l.comentarios || '').toLowerCase().includes('qconcursos') ||
+        (l as any).origem === 'qconcursos'
+      )
+    );
+
+    let totalQuestoes = 0;
+    let totalAcertos = 0;
+    let totalErros = 0;
+    let tempoTotalMin = 0;
+
+    const porMateriaMap: { [matId: string]: { materia: Materia; total: number; acertos: number; erros: number; bancas: Set<string> } } = {};
+
+    (materias || []).forEach(m => {
+      if (m && m.id) {
+        porMateriaMap[m.id] = { materia: m, total: 0, acertos: 0, erros: 0, bancas: new Set() };
+      }
+    });
+
+    logsQc.forEach(l => {
+      const q = Math.max(1, Number(l.questoesResolvidas) || 1);
+      const a = Math.max(0, Number(l.questoesAcertadas) || 0);
+      const e = Math.max(0, Number(l.questoesErradas) || Math.max(0, q - a));
+      totalQuestoes += q;
+      totalAcertos += a;
+      totalErros += e;
+      tempoTotalMin += (Number(l.duracaoMinutos) || 0);
+
+      const matObj = (materias || []).find(m => casarMateriaLog(m, l.materiaId));
+      const matKey = matObj ? matObj.id : String(l.materiaId || 'geral');
+
+      if (!porMateriaMap[matKey]) {
+        porMateriaMap[matKey] = {
+          materia: {
+            id: matKey,
+            sigla: matKey === 'geral' ? 'QC' : matKey.slice(0, 3).toUpperCase(),
+            nome: matKey === 'geral' ? 'QConcursos Geral' : (matKey.charAt(0).toUpperCase() + matKey.slice(1)),
+            cor: '#38BDF8',
+            aulas: []
+          } as Materia,
+          total: 0,
+          acertos: 0,
+          erros: 0,
+          bancas: new Set()
+        };
+      }
+
+      porMateriaMap[matKey].total += q;
+      porMateriaMap[matKey].acertos += a;
+      porMateriaMap[matKey].erros += e;
+      if (l.comentarios) {
+        const matchBanca = l.comentarios.match(/\[(.*?)\]/);
+        if (matchBanca) porMateriaMap[matKey].bancas.add(matchBanca[1]);
+      }
+    });
+
+    const taxaGlobal = totalQuestoes > 0 ? Math.round((totalAcertos / totalQuestoes) * 100) : 0;
+    const listaPorMateria = Object.values(porMateriaMap)
+      .filter(item => Boolean(item && item.materia))
+      .map(item => ({
+        ...item,
+        taxa: item.total > 0 ? Math.round((item.acertos / item.total) * 100) : 0,
+        bancasStr: Array.from(item.bancas).join(', ') || 'Cebraspe / FGV'
+      }))
+      .sort((a, b) => b.total - a.total);
+
+    return {
+      totalQuestoes,
+      totalAcertos,
+      totalErros,
+      taxaGlobal,
+      tempoHoras: parseFloat((tempoTotalMin / 60).toFixed(1)),
+      listaPorMateria,
+      recentes: logsQc.slice(-50).reverse()
+    };
+  }, [materias, historico]);
 
   // =========================================================================
   // 4. SUBMISSÃO DO LANÇAMENTO MANUAL DE QUESTÕES
@@ -660,6 +756,18 @@ export default function EstatisticasDesempenho({
         >
           <Zap size={16} className={subAba === 'flashcards' ? 'text-[#C5A059]' : ''} />
           3. Flashcards & Retenção
+        </button>
+
+        <button
+          onClick={() => setSubAba('qconcursos')}
+          className={`min-h-[44px] px-4 sm:px-5 py-2.5 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2.5 transition-all border-b-2 cursor-pointer shrink-0 whitespace-nowrap touch-manipulation active:scale-95 ${
+            subAba === 'qconcursos'
+              ? 'border-[#C5A059] text-white bg-[#0F172A]/80 shadow-md'
+              : 'border-transparent text-[#64748B] hover:text-[#C5A059]'
+          }`}
+        >
+          <Database size={16} className={subAba === 'qconcursos' ? 'text-[#C5A059]' : ''} />
+          4. QConcursos (Extensão)
         </button>
       </div>
 
@@ -986,7 +1094,7 @@ export default function EstatisticasDesempenho({
                             const isTopicosAberto = !!aulasAbertasTopicos[aula.id];
 
                             return (
-                              <React.Fragment key={aula.id}>
+                              <Fragment key={aula.id}>
                                 <tr className="hover:bg-[#1E293B]/20 transition-colors">
                                   <td className="py-3 px-3 sm:px-4 font-sans text-white sticky left-0 z-10 bg-[#0F172A] border-r border-[#1E293B]/80 shadow-[2px_0_6px_-2px_rgba(0,0,0,0.7)] min-w-[170px] sm:min-w-0">
                                     <div className="flex items-start justify-between gap-2">
@@ -1138,7 +1246,7 @@ export default function EstatisticasDesempenho({
                                     </td>
                                   </tr>
                                 )}
-                              </React.Fragment>
+                              </Fragment>
                             );
                           })}
                         </tbody>
@@ -1426,50 +1534,82 @@ export default function EstatisticasDesempenho({
 
             {/* VISUALIZAÇÃO MOBILE (CARDS NATIVOS TOUCH-FRIENDLY SEM SCROLL HORIZONTAL) */}
             <div className="md:hidden divide-y divide-[#1E293B]/60 p-3 space-y-2.5" id="flashcards-mobile-cards">
-              {estatisticasFlashcards.porMateria.map(item => (
-                <div key={`flash-card-${item.materia.id}`} className="bg-[#0C0E12] border border-[#1E293B] p-3.5 rounded-xl space-y-2.5 active:scale-[0.99] transition-transform">
-                  <div className="flex items-center justify-between gap-2 border-b border-[#1E293B]/60 pb-2">
-                    <div className="flex items-center gap-2 min-w-0 flex-1 mr-2">
-                      <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] font-bold shrink-0">
-                        {item.materia.sigla}
+              {estatisticasFlashcards.porMateria.map(item => {
+                const aberto = !!materiasAbertasFlashcards[item.materia.id];
+                const temL3 = item.topicosL3 && item.topicosL3.length > 0;
+                return (
+                  <div key={`flash-card-${item.materia.id}`} className="bg-[#0C0E12] border border-[#1E293B] p-3.5 rounded-xl space-y-2.5 transition-all">
+                    <div className="flex items-center justify-between gap-2 border-b border-[#1E293B]/60 pb-2">
+                      <div className="flex items-center gap-2 min-w-0 flex-1 mr-2">
+                        <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] font-bold shrink-0">
+                          {item.materia.sigla}
+                        </span>
+                        <span className="font-semibold text-xs text-white truncate min-w-0">{item.materia.nome}</span>
+                      </div>
+                      <span className={`inline-block px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border shrink-0 ${item.badgeBg} ${item.corDominio}`}>
+                        {item.nivelDominio}
                       </span>
-                      <span className="font-semibold text-xs text-white truncate min-w-0">{item.materia.nome}</span>
                     </div>
-                    <span className={`inline-block px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border shrink-0 ${item.badgeBg} ${item.corDominio}`}>
-                      {item.nivelDominio}
-                    </span>
-                  </div>
 
-                  <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[10px]">
-                    <div className="bg-[#1E293B]/40 p-2 rounded">
-                      <span className="text-[8px] text-[#94A3B8] block uppercase">Total Cards</span>
-                      <strong className="text-white text-xs">{item.totalCards > 0 ? item.totalCards : '—'}</strong>
+                    <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[10px]">
+                      <div className="bg-[#1E293B]/40 p-2 rounded">
+                        <span className="text-[8px] text-[#94A3B8] block uppercase">Total Cards</span>
+                        <strong className="text-white text-xs">{item.totalCards > 0 ? item.totalCards.toLocaleString('pt-BR') : '—'}</strong>
+                      </div>
+                      <div className="bg-[#1E293B]/40 p-2 rounded">
+                        <span className="text-[8px] text-[#94A3B8] block uppercase">Tópicos L3</span>
+                        <strong className="text-[#38BDF8] text-xs">{item.totalTopicos > 0 ? item.totalTopicos : '—'}</strong>
+                      </div>
+                      <div className="bg-[#1E293B]/40 p-2 rounded">
+                        <span className="text-[8px] text-[#94A3B8] block uppercase">Cards Estudados</span>
+                        <strong className="text-purple-300 text-xs">{item.totalQ}</strong>
+                      </div>
+                      <div className="bg-[#1E293B]/40 p-2 rounded">
+                        <span className="text-[8px] text-[#94A3B8] block uppercase">Sessões</span>
+                        <strong className="text-white text-xs">{item.sessoes}</strong>
+                      </div>
+                      <div className="bg-[#1E293B]/40 p-2 rounded">
+                        <span className="text-[8px] text-[#94A3B8] block uppercase">Horas</span>
+                        <strong className="text-white text-xs">{item.horas}h</strong>
+                      </div>
+                      <div className="bg-[#1E293B]/40 p-2 rounded">
+                        <span className="text-[8px] text-[#94A3B8] block uppercase">Retenção / FSRS</span>
+                        <strong className="text-emerald-400 text-xs font-bold">
+                          {item.totalQ > 0 ? `${item.taxa}%` : (item.sessoes > 0 ? '—' : '0%')}
+                        </strong>
+                      </div>
                     </div>
-                    <div className="bg-[#1E293B]/40 p-2 rounded">
-                      <span className="text-[8px] text-[#94A3B8] block uppercase">Tópicos L2</span>
-                      <strong className="text-[#38BDF8] text-xs">{item.totalTopicos > 0 ? item.totalTopicos : '—'}</strong>
-                    </div>
-                    <div className="bg-[#1E293B]/40 p-2 rounded">
-                      <span className="text-[8px] text-[#94A3B8] block uppercase">Cards Estudados</span>
-                      <strong className="text-purple-300 text-xs">{item.totalQ}</strong>
-                    </div>
-                    <div className="bg-[#1E293B]/40 p-2 rounded">
-                      <span className="text-[8px] text-[#94A3B8] block uppercase">Sessões</span>
-                      <strong className="text-white text-xs">{item.sessoes}</strong>
-                    </div>
-                    <div className="bg-[#1E293B]/40 p-2 rounded">
-                      <span className="text-[8px] text-[#94A3B8] block uppercase">Horas</span>
-                      <strong className="text-white text-xs">{item.horas}h</strong>
-                    </div>
-                    <div className="bg-[#1E293B]/40 p-2 rounded">
-                      <span className="text-[8px] text-[#94A3B8] block uppercase">Retenção / FSRS</span>
-                      <strong className="text-emerald-400 text-xs font-bold">
-                        {item.totalQ > 0 ? `${item.taxa}%` : (item.sessoes > 0 ? '—' : '0%')}
-                      </strong>
-                    </div>
+
+                    {temL3 && (
+                      <div className="pt-1">
+                        <button
+                          onClick={() => toggleTopicosFlashcards(item.materia.id)}
+                          className="w-full py-1.5 px-3 bg-[#1E293B]/60 hover:bg-[#1E293B] border border-[#334155]/60 rounded-lg text-[10px] font-mono text-[#38BDF8] flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          {aberto ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                          {aberto ? 'Ocultar Detalhes dos Tópicos (L3)' : `Ver Detalhes dos ${item.totalTopicos} Tópicos (L3)`}
+                        </button>
+
+                        {aberto && (
+                          <div className="mt-2 space-y-1.5 p-2 bg-[#080A0E] rounded-lg border border-[#1E293B]/80 font-mono text-[10px]">
+                            {item.topicosL3.map((top, idx) => (
+                              <div key={`${item.materia.id}-m-l3-${idx}`} className="flex items-center justify-between py-1 border-b border-[#1E293B]/40 last:border-0">
+                                <span className="text-[#E2E8F0] font-sans truncate mr-2 flex-1">{top?.topicoL3 || 'Subtópico'}</span>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="text-[#38BDF8] font-bold">{top?.totalCards ?? 0} cards</span>
+                                  {(top?.retentionRate ?? 0) > 0 && (
+                                    <span className="text-emerald-400 font-bold">({top.retentionRate}%)</span>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* VISUALIZAÇÃO DESKTOP: TABELA COMPLETA COM TODAS AS COLUNAS (>= 768px) */}
@@ -1484,7 +1624,7 @@ export default function EstatisticasDesempenho({
                   <tr>
                     <th className="py-3 px-4">Matéria</th>
                     <th className="py-3 px-3 text-center">Total Flashcards</th>
-                    <th className="py-3 px-3 text-center">Tópicos (L2)</th>
+                    <th className="py-3 px-3 text-center">Tópicos (L3)</th>
                     <th className="py-3 px-3 text-center">Cards Estudados</th>
                     <th className="py-3 px-3 text-center">Sessões</th>
                     <th className="py-3 px-3 text-center">Horas</th>
@@ -1494,41 +1634,329 @@ export default function EstatisticasDesempenho({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#1E293B]/60 font-mono">
-                  {estatisticasFlashcards.porMateria.map(item => (
-                    <tr key={item.materia.id} className="hover:bg-[#1E293B]/20 transition-colors">
-                      <td className="py-3 px-4 font-sans text-white font-semibold">
-                        <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] mr-2">
-                          {item.materia.sigla}
-                        </span>
-                        {item.materia.nome}
-                      </td>
-                      <td className="py-3 px-3 text-center text-white font-bold">
-                        {item.totalCards > 0 ? item.totalCards.toLocaleString('pt-BR') : '—'}
-                      </td>
-                      <td className="py-3 px-3 text-center text-[#38BDF8]">
-                        {item.totalTopicos > 0 ? item.totalTopicos : '—'}
-                      </td>
-                      <td className="py-3 px-3 text-center text-purple-300 font-bold">
-                        {item.totalQ}
-                      </td>
-                      <td className="py-3 px-3 text-center text-white">{item.sessoes}</td>
-                      <td className="py-3 px-3 text-center text-[#94A3B8]">{item.horas}h</td>
-                      <td className="py-3 px-3 text-center font-bold text-emerald-400">
-                        {item.totalQ > 0 ? `${item.taxa}%` : (item.sessoes > 0 ? '—' : '0%')}
-                      </td>
-                      <td className="py-3 px-3 text-center text-[#C5A059] font-bold">
-                        {item.estabilidadeFSRS}
-                      </td>
-                      <td className="py-3 px-4 text-center">
-                        <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold border ${item.badgeBg} ${item.corDominio}`}>
-                          {item.nivelDominio}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {estatisticasFlashcards.porMateria.map(item => {
+                    const aberto = !!materiasAbertasFlashcards[item.materia.id];
+                    const temL3 = item.topicosL3 && item.topicosL3.length > 0;
+                    return (
+                      <Fragment key={item.materia.id}>
+                        <tr className="hover:bg-[#1E293B]/20 transition-colors">
+                          <td className="py-3 px-4 font-sans text-white font-semibold">
+                            <div className="flex items-center gap-2">
+                              {temL3 && (
+                                <button
+                                  onClick={() => toggleTopicosFlashcards(item.materia.id)}
+                                  className="p-1 text-[#38BDF8] hover:text-white hover:bg-[#1E293B] rounded transition-colors cursor-pointer"
+                                  title={aberto ? 'Ocultar subtópicos L3' : 'Expandir subtópicos L3'}
+                                >
+                                  {aberto ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                </button>
+                              )}
+                              <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] mr-1">
+                                {item.materia.sigla}
+                              </span>
+                              <span className="truncate">{item.materia.nome}</span>
+                              {temL3 && (
+                                <button
+                                  onClick={() => toggleTopicosFlashcards(item.materia.id)}
+                                  className="ml-auto text-[10px] text-[#38BDF8] hover:underline cursor-pointer font-mono"
+                                >
+                                  {aberto ? 'Fechar L3' : `+ Detalhes L3 (${item.totalTopicos})`}
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-center text-white font-bold">
+                            {item.totalCards > 0 ? item.totalCards.toLocaleString('pt-BR') : '—'}
+                          </td>
+                          <td className="py-3 px-3 text-center text-[#38BDF8]">
+                            {item.totalTopicos > 0 ? item.totalTopicos : '—'}
+                          </td>
+                          <td className="py-3 px-3 text-center text-purple-300 font-bold">
+                            {item.totalQ}
+                          </td>
+                          <td className="py-3 px-3 text-center text-white">{item.sessoes}</td>
+                          <td className="py-3 px-3 text-center text-[#94A3B8]">{item.horas}h</td>
+                          <td className="py-3 px-3 text-center font-bold text-emerald-400">
+                            {item.totalQ > 0 ? `${item.taxa}%` : (item.sessoes > 0 ? '—' : '0%')}
+                          </td>
+                          <td className="py-3 px-3 text-center text-[#C5A059] font-bold">
+                            {item.estabilidadeFSRS}
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold border ${item.badgeBg} ${item.corDominio}`}>
+                              {item.nivelDominio}
+                            </span>
+                          </td>
+                        </tr>
+
+                        {/* ACCORDION DE SUBTÓPICOS L3 DA DISCIPLINA */}
+                        {aberto && temL3 && (
+                          <tr className="bg-[#080A0E]">
+                            <td colSpan={9} className="p-4 border-b border-[#1E293B]">
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between text-xs font-mono text-[#94A3B8] border-b border-[#1E293B]/80 pb-2">
+                                  <span className="font-bold text-[#38BDF8] flex items-center gap-1.5">
+                                    <Layers size={14} /> Subtópicos Canônicos (L3) de [{item.materia.sigla}] {item.materia.nome}
+                                  </span>
+                                  <span className="text-[11px] text-[#64748B]">
+                                    Total: {item.topicosL3.length} tópicos mapeados no SuperFlash
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1">
+                                  {item.topicosL3.map((top, idx) => (
+                                    <div key={`${item.materia.id}-l3-${idx}`} className="p-2.5 bg-[#0F172A]/80 border border-[#1E293B] rounded-lg space-y-1">
+                                      <div className="flex items-start justify-between gap-2">
+                                        <span className="font-sans text-xs text-white font-medium line-clamp-2">
+                                          {top?.topicoL3 || 'Subtópico'}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 bg-[#38BDF8]/10 text-[#38BDF8] rounded font-mono text-[10px] font-bold shrink-0">
+                                          {top?.totalCards ?? 0} cards
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center justify-between text-[10px] font-mono text-[#94A3B8] pt-1 border-t border-[#1E293B]/40">
+                                        <span>Retenção: <strong className={(top?.retentionRate ?? 0) >= 80 ? 'text-emerald-400' : 'text-amber-400'}>{(top?.retentionRate ?? 0) > 0 ? `${top.retentionRate}%` : '—'}</strong></span>
+                                        <span>A Revisar: <strong className={(top?.dueCards ?? 0) > 0 ? 'text-amber-400' : 'text-slate-400'}>{top?.dueCards ?? 0}</strong></span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
+          </div>
+        </motion.div>
+      )}
+
+      {/* =========================================================================
+          SUB-ABA 4: QCONCURSOS (EXTENSÃO CHROME)
+      ========================================================================= */}
+      {subAba === 'qconcursos' && (
+        <motion.div 
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2 }}
+          className="space-y-6"
+        >
+          {/* CARDS DE RESUMO DO QCONCURSOS */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+            <div className="bg-[#0F172A] border border-[#1E293B] p-4 rounded-xl space-y-1">
+              <span className="text-[#94A3B8] uppercase font-mono text-[10px] flex items-center gap-1.5">
+                <Database size={14} className="text-[#38BDF8]" /> Total Resolvidas (QC)
+              </span>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-bold font-mono text-white">
+                  {estatisticasQConcursos.totalQuestoes.toLocaleString('pt-BR')}
+                </span>
+                <span className="text-[10px] text-[#64748B] font-mono">extensão</span>
+              </div>
+            </div>
+
+            <div className="bg-[#0F172A] border border-[#1E293B] p-4 rounded-xl space-y-1">
+              <span className="text-[#94A3B8] uppercase font-mono text-[10px] flex items-center gap-1.5">
+                <Target size={14} className="text-emerald-400" /> Taxa de Assertividade
+              </span>
+              <div className="flex items-baseline gap-2">
+                <span className={`text-2xl font-bold font-mono ${
+                  estatisticasQConcursos.taxaGlobal >= 80 ? 'text-emerald-400' : 
+                  estatisticasQConcursos.taxaGlobal >= 60 ? 'text-[#C5A059]' : 'text-rose-400'
+                }`}>
+                  {estatisticasQConcursos.taxaGlobal}%
+                </span>
+                <span className="text-[10px] text-[#64748B] font-mono">Cebraspe/FGV</span>
+              </div>
+            </div>
+
+            <div className="bg-[#0F172A] border border-[#1E293B] p-4 rounded-xl space-y-1">
+              <span className="text-[#94A3B8] uppercase font-mono text-[10px] flex items-center gap-1.5">
+                <CheckCircle size={14} className="text-emerald-400" /> Acertos vs Erros
+              </span>
+              <div className="flex items-baseline gap-2 font-mono">
+                <span className="text-2xl font-bold text-emerald-400">{estatisticasQConcursos.totalAcertos}</span>
+                <span className="text-sm text-[#64748B]">/</span>
+                <span className="text-lg font-bold text-rose-400">{estatisticasQConcursos.totalErros}</span>
+              </div>
+            </div>
+
+            <div className="bg-[#0F172A] border border-[#1E293B] p-4 rounded-xl space-y-1">
+              <span className="text-[#94A3B8] uppercase font-mono text-[10px] flex items-center gap-1.5">
+                <Clock size={14} className="text-[#C5A059]" /> Tempo Dedicado (QC)
+              </span>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-bold font-mono text-white">
+                  {estatisticasQConcursos.tempoHoras}h
+                </span>
+                <span className="text-[10px] text-[#64748B] font-mono">registrado</span>
+              </div>
+            </div>
+          </div>
+
+          {/* STATUS DA EXTENSÃO & INSTRUÇÕES */}
+          <div className="p-4 bg-[#0F172A]/70 border border-[#1E293B] rounded-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-xs">
+            <div className="space-y-1">
+              <h4 className="font-bold text-white flex items-center gap-2">
+                <Sparkles size={16} className="text-[#C5A059]" /> Captura Automática QConcursos Ativa
+              </h4>
+              <p className="text-[#94A3B8]">
+                A extensão do Chrome envia automaticamente cada resolução para <code className="text-[#38BDF8] bg-[#0C0E12] px-1 py-0.5 rounded">http://tcu.local/api/questoes</code> via rede local ou Tailscale.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-950/60 border border-emerald-500/40 text-emerald-400 rounded-full font-mono text-[10px]">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Endpoint Pronto
+              </span>
+            </div>
+          </div>
+
+          {/* TABELA DE DESEMPENHO POR MATÉRIA NO QCONCURSOS */}
+          <div className="bg-[#0F172A] border border-[#1E293B] rounded-xl overflow-hidden shadow-lg">
+            <div className="p-4 border-b border-[#1E293B] flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-white text-sm font-display flex items-center gap-2">
+                  <Target size={16} className="text-[#C5A059]" /> Assertividade por Disciplina no QConcursos
+                </h3>
+                <p className="text-[#94A3B8] text-xs mt-0.5">
+                  Taxas calculadas a partir das questões resolvidas diretamente na plataforma
+                </p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto touch-pan-x">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#0C0E12] text-[#94A3B8] uppercase font-mono text-[10px] border-b border-[#1E293B]">
+                  <tr>
+                    <th className="py-3 px-4">Disciplina</th>
+                    <th className="py-3 px-3 text-center">Resolvidas</th>
+                    <th className="py-3 px-3 text-center">Acertos</th>
+                    <th className="py-3 px-3 text-center">Erros</th>
+                    <th className="py-3 px-3 text-center">Assertividade</th>
+                    <th className="py-3 px-4 text-center">Bancas Registradas</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E293B]/60 font-mono">
+                  {estatisticasQConcursos.listaPorMateria.map((item, idx) => {
+                    const matKey = item.materia?.id || `qc-unknown-${idx}`;
+                    return (
+                      <tr key={`qc-mat-${matKey}`} className="hover:bg-[#1E293B]/20 transition-colors">
+                        <td className="py-3 px-4 font-sans text-white font-semibold">
+                          <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] mr-2">
+                            {item.materia?.sigla || 'QC'}
+                          </span>
+                          {item.materia?.nome || 'Disciplina Geral'}
+                        </td>
+                        <td className="py-3 px-3 text-center text-white font-bold">
+                          {item.total > 0 ? item.total : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-center text-emerald-400 font-bold">
+                          {item.acertos > 0 ? item.acertos : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-center text-rose-400 font-bold">
+                          {item.erros > 0 ? item.erros : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-center">
+                          {item.total > 0 ? (
+                            <div className="flex items-center justify-center gap-2">
+                              <span className={`font-bold ${
+                                item.taxa >= 80 ? 'text-emerald-400' :
+                                item.taxa >= 60 ? 'text-[#C5A059]' : 'text-rose-400'
+                              }`}>
+                                {item.taxa}%
+                              </span>
+                              <div className="w-16 h-1.5 bg-[#1E293B] rounded-full overflow-hidden hidden sm:block">
+                                <div 
+                                  className={`h-full ${
+                                    item.taxa >= 80 ? 'bg-emerald-500' :
+                                    item.taxa >= 60 ? 'bg-[#C5A059]' : 'bg-rose-500'
+                                  }`} 
+                                  style={{ width: `${item.taxa}%` }}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-[#64748B]">Sem dados</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-center text-[10px] text-[#94A3B8]">
+                          {item.bancasStr}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* HISTÓRICO DAS ÚLTIMAS QUESTÕES RESOLVIDAS NA EXTENSÃO */}
+          <div className="bg-[#0F172A] border border-[#1E293B] rounded-xl overflow-hidden shadow-lg">
+            <div className="p-4 border-b border-[#1E293B] flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-white text-sm font-display flex items-center gap-2">
+                  <Clock size={16} className="text-[#38BDF8]" /> Últimas Questões Capturadas pela Extensão
+                </h3>
+                <p className="text-[#94A3B8] text-xs mt-0.5">
+                  Registro em tempo real de acertos e erros enviados pelo navegador
+                </p>
+              </div>
+              <span className="text-xs font-mono text-[#64748B]">
+                {estatisticasQConcursos.recentes.length} itens
+              </span>
+            </div>
+
+            {estatisticasQConcursos.recentes.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[#94A3B8] space-y-2">
+                <Database size={32} className="mx-auto text-[#64748B] opacity-60" />
+                <p>Nenhuma questão capturada pelo QConcursos ainda.</p>
+                <p className="text-[10px] text-[#64748B]">
+                  Abra uma questão no QConcursos com a extensão ativada e resolva-a para ver o feed em tempo real aqui!
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-[#1E293B]/60 max-h-[480px] overflow-y-auto">
+                {estatisticasQConcursos.recentes.map(log => {
+                  const acertou = (log.questoesAcertadas || 0) > 0;
+                  const dataFmt = new Date(log.data).toLocaleString('pt-BR', {
+                    day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
+                  });
+                  return (
+                    <div key={log.id} className="p-3.5 hover:bg-[#1E293B]/20 transition-colors flex items-center justify-between gap-3 text-xs">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className={`p-1.5 rounded-lg shrink-0 ${acertou ? 'bg-emerald-950/60 text-emerald-400' : 'bg-rose-950/60 text-rose-400'}`}>
+                          {acertou ? <CheckCircle size={16} /> : <XCircle size={16} />}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-white truncate">
+                              {log.materiaId}
+                            </span>
+                            <span className="text-[10px] font-mono text-[#64748B]">
+                              {log.aulaId}
+                            </span>
+                          </div>
+                          {log.comentarios && (
+                            <p className="text-[11px] text-[#94A3B8] truncate mt-0.5">
+                              {log.comentarios}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0 font-mono text-[10px] text-[#64748B]">
+                        <span>{dataFmt}</span>
+                        <div className="text-[9px] text-[#38BDF8]">
+                          {acertou ? '+1 Acerto' : '+1 Erro'}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </motion.div>
       )}

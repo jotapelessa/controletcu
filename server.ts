@@ -332,8 +332,20 @@ app.post("/api/diagnostico", limiter, async (req, res) => {
       ? `Total acumulado em Flashcards: ${horasFlashTotal.toFixed(1)}h em ${logsFlashcards.length} sessões de repetição espaçada. Total de ${cardsFlashTotal} cards respondidos com ${taxaRetencaoFlashGeral}% de retenção FSRS-5.\n${flashcardPorMateriaResumo || 'Sessões distribuídas no baralho geral.'}`
       : "Nenhuma sessão de flashcards do SuperFlash TCU sincronizada ainda.";
 
+    // Agregação de Questões do QConcursos (Extensão Chrome)
+    const logsQconcursos = (historico || []).filter((h: any) => h && h.tipo === 'Questões' && (String(h.id || '').startsWith('qc_') || String(h.comentarios || '').toLowerCase().includes('qconcursos') || h.origem === 'qconcursos'));
+    const qcTotalQ = logsQconcursos.reduce((acc: number, h: any) => acc + (h.questoesResolvidas || 1), 0);
+    const qcTotalA = logsQconcursos.reduce((acc: number, h: any) => acc + (h.questoesAcertadas || 0), 0);
+    const qcTotalE = logsQconcursos.reduce((acc: number, h: any) => acc + (h.questoesErradas || 0), 0);
+    const qcTaxa = qcTotalQ > 0 ? Math.round((qcTotalA / qcTotalQ) * 100) : 0;
+    const qcHoras = (logsQconcursos.reduce((acc: number, h: any) => acc + (h.duracaoMinutos || 2), 0) / 60).toFixed(1);
+
+    const qconcursosResumoTexto = logsQconcursos.length > 0
+      ? `Total resolvido no QConcursos: ${qcTotalQ} questões (${qcTotalA} acertos, ${qcTotalE} erros | ${qcTaxa}% de assertividade bruta em bancas Cebraspe/FGV ao longo de ${qcHoras}h).`
+      : "Nenhuma questão da extensão QConcursos registrada ainda.";
+
     const prompt = `Você é um Coach e Mentor altamente especializado no concurso de Auditor Federal de Controle Externo do TCU (Tribunal de Contas da União), a carreira de auditoria e controle mais exigente do país.
-Analise a telemetria integral de todas as áreas da plataforma do aluno (Painel Geral, Ciclo de Estudos, Histórico de Ciclos, Cronograma Semanal, Material do Estratégia, Revisões Espaçadas, Simulados da Banca, Redações Discursivas e Flashcards SRS Mobile FSRS-5) e elabore um diagnóstico tático completo de alto impacto.
+Analise a telemetria integral de todas as áreas da plataforma do aluno (Painel Geral, Ciclo de Estudos, Histórico de Ciclos, Cronograma Semanal, Material do Estratégia, Revisões Espaçadas, Simulados da Banca, Redações Discursivas, Flashcards SRS Mobile FSRS-5 e Questões de Prova do QConcursos) e elabore um diagnóstico tático completo de alto impacto.
 
 ### 1. Repartição de Horas Periodizadas (Gráfico Horizontal de Foco):
 ${periodizadasResumo}
@@ -364,6 +376,16 @@ ${tendencias14d.promptSecaoTendencias}
 
 ### 9. Telemetria do SuperFlash TCU (Flashcards SRS - Algoritmo FSRS-5):
 ${flashcardsResumoTexto}
+
+### 10. Telemetria de Questões Reais de Prova (QConcursos - Extensão Chrome):
+${qconcursosResumoTexto}
+
+### DIRETRIZ DE ISOLAMENTO DOS 3 PILARES DE ESTUDO:
+Você deve analisar e orientar o estudante mantendo a separação clara e objetiva entre os 3 pilares:
+1. TCU Local (Aulas em PDF, Cronograma Semanal e Teoria Base);
+2. SuperFlash TCU (Fixação e retenção de longo prazo com FSRS-5);
+3. QConcursos (Treinamento prático de prova com questões de bancas reais Cebraspe/FGV).
+NUNCA trate revisões rápidas de flashcards como se fossem questões de prova ou teoria! Cruze os dados para orientar estrategicamente o aluno: se ele fechou a teoria no Estratégia, como está sua retenção no SuperFlash e qual sua assertividade real nas questões do QConcursos.
 
 ${DIRETRIZ_ANTI_ALUCINACAO}
 
@@ -1964,96 +1986,98 @@ app.post("/api/questoes", async (req, res) => {
     );
 
     if (temIdentificacao) {
-      // Obter matérias atuais do estado ou padrão
-      const baseMaterias = existing?.materias && Array.isArray(existing.materias) && existing.materias.length > 0
-        ? existing.materias
-        : JSON.parse(JSON.stringify(MATERIAS_PADRAO));
-      
       const isAcerto = resultado === 'acerto';
       const canonicalMateriaId = MATERIAS_ALIASES[mapeamento.materiaId] || mapeamento.materiaId;
 
-      const novasMaterias = baseMaterias.map((m: any) => {
-        const matchMat = m.id === canonicalMateriaId ||
-          m.id === mapeamento.materiaId ||
-          MATERIAS_ALIASES[m.id] === canonicalMateriaId ||
-          (m.sigla && mapeamento.materiaSigla && m.sigla.toUpperCase() === mapeamento.materiaSigla.toUpperCase());
+      // Carimbo de data no fuso oficial de Brasília (ACH-27)
+      const agora = new Date();
+      const dataBrasilia = agora.toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }).replace(" ", "T") + "-03:00";
 
-        if (!matchMat) return m;
+      // Isolamento dos 3 Pilares: questões do QConcursos NÃO alteram as aulas do edital do Estratégia
+      logGerado = {
+        id: `qc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        data: dataBrasilia,
+        materiaId: canonicalMateriaId,
+        aulaId: mapeamento.aulaTitulo || mapeamento.aulaId || 'QConcursos',
+        duracaoMinutos: 2,
+        questoesResolvidas: 1,
+        questoesAcertadas: isAcerto ? 1 : 0,
+        questoesErradas: isAcerto ? 0 : 1,
+        tipo: 'Questões',
+        origem: 'qconcursos',
+        comentarios: `QConcursos ${qId}: [${banca || 'Banca'}] ${assuntoQC || ''}`.trim()
+      };
 
-        const novasAulas = m.aulas.map((a: any) => {
-          const matchAula = (Boolean(mapeamento.aulaId) && a.id === mapeamento.aulaId) ||
-            (mapeamento.aulaNumero !== undefined && mapeamento.aulaNumero !== null && !isNaN(Number(mapeamento.aulaNumero)) && a.numero === Number(mapeamento.aulaNumero));
+      const existingHist = Array.isArray(existing?.historico) ? existing.historico : [];
+      const novoHistorico = [...existingHist, logGerado];
 
-          if (!matchAula) return a;
+      liveSyncRevision++;
+      const nowMs = Date.now();
+      const updatedPacket = {
+        ...(existing || {}),
+        type: "live_sync_update",
+        revision: liveSyncRevision,
+        serverNowMs: nowMs,
+        scope: "full",
+        isExplicitUserAction: true,
+        userId: targetUserId !== "default" ? targetUserId : existing?.userId || "default",
+        senderDeviceId: "qconcursos_extension",
+        updatedAtMs: nowMs,
+        historico: novoHistorico
+      };
 
-          const qa = (a.questoesAcertadas || 0) + (isAcerto ? 1 : 0);
-          const qe = (a.questoesErradas || 0) + (isAcerto ? 0 : 1);
-          const qr = qa + qe; // Rigorosa invariante matemática Q = A + E
-          const horas = Number(((a.horasEstudadas || 0) + (2 / 60)).toFixed(2));
-
-          aulaAtualizada = {
-            ...a,
-            questoesResolvidas: qr,
-            questoesAcertadas: qa,
-            questoesErradas: qe,
-            horasEstudadas: horas
-          };
-          return aulaAtualizada;
-        });
-
-        return {
-          ...m,
-          aulas: novasAulas
-        };
-      });
-
-      if (aulaAtualizada) {
-        // Carimbo de data no fuso oficial de Brasília (ACH-27)
-        const agora = new Date();
-        const dataBrasilia = agora.toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }).replace(" ", "T") + "-03:00";
-
-        logGerado = {
-          id: `qc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          data: dataBrasilia,
-          materiaId: canonicalMateriaId,
-          aulaId: aulaAtualizada.id,
-          duracaoMinutos: 2,
-          questoesResolvidas: 1,
-          questoesAcertadas: isAcerto ? 1 : 0,
-          questoesErradas: isAcerto ? 0 : 1,
-          tipo: 'Questões',
-          comentarios: `QConcursos ${qId}: ${assuntoQC || ''}`.trim()
-        };
-
-        const existingHist = Array.isArray(existing?.historico) ? existing.historico : [];
-        const novoHistorico = [...existingHist, logGerado];
-
-        liveSyncRevision++;
-        const nowMs = Date.now();
-        const updatedPacket = {
-          ...(existing || {}),
-          type: "live_sync_update",
-          revision: liveSyncRevision,
-          serverNowMs: nowMs,
-          scope: "full",
-          isExplicitUserAction: true,
-          userId: targetUserId !== "default" ? targetUserId : existing?.userId || "default",
-          senderDeviceId: "qconcursos_extension",
-          updatedAtMs: nowMs,
-          materias: novasMaterias,
-          historico: novoHistorico
-        };
-
-        latestLiveSyncState.set(targetUserId, updatedPacket);
-        latestLiveSyncState.set("default", updatedPacket);
-        if (existing?.userId && existing.userId !== "default") {
-          latestLiveSyncState.set(existing.userId, updatedPacket);
-        }
-
-        // Disparar broadcast via SSE para atualizar a interface do usuário em tempo real
-        broadcastLiveSync(updatedPacket, targetUserId);
-        updatedLiveSync = true;
+      latestLiveSyncState.set(targetUserId, updatedPacket);
+      latestLiveSyncState.set("default", updatedPacket);
+      if (existing?.userId && existing.userId !== "default") {
+        latestLiveSyncState.set(existing.userId, updatedPacket);
       }
+
+      // Disparar broadcast via SSE para atualizar a interface do usuário em tempo real
+      broadcastLiveSync(updatedPacket, targetUserId);
+      updatedLiveSync = true;
+    }
+
+    if (!logGerado) {
+      // Fallback robusto: grava o log na matéria identificada mesmo sem aula específica cadastrada
+      const rawMateria = String(mapeamento?.materiaId || disciplinaQC || "geral").toLowerCase();
+      const canonicalMateriaId = MATERIAS_ALIASES[rawMateria] || MATERIAS_ALIASES[mapeamento?.materiaId] || "geral";
+      const isAcerto = resultado === 'acerto';
+      const agora = new Date();
+      const dataBrasilia = agora.toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }).replace(" ", "T") + "-03:00";
+
+      logGerado = {
+        id: `qc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        data: dataBrasilia,
+        materiaId: canonicalMateriaId,
+        aulaId: 'QConcursos Geral',
+        duracaoMinutos: 2,
+        questoesResolvidas: 1,
+        questoesAcertadas: isAcerto ? 1 : 0,
+        questoesErradas: isAcerto ? 0 : 1,
+        tipo: 'Questões',
+        comentarios: `QConcursos ${qId}: ${disciplinaQC || ''} - ${assuntoQC || ''}`.trim()
+      };
+
+      const existingHist = Array.isArray(existing?.historico) ? existing.historico : [];
+      const novoHistorico = [...existingHist, logGerado];
+      liveSyncRevision++;
+      const nowMs = Date.now();
+      const updatedPacket = {
+        ...(existing || {}),
+        type: "live_sync_update",
+        revision: liveSyncRevision,
+        serverNowMs: nowMs,
+        scope: "full",
+        isExplicitUserAction: true,
+        userId: targetUserId !== "default" ? targetUserId : existing?.userId || "default",
+        senderDeviceId: "qconcursos_extension",
+        updatedAtMs: nowMs,
+        historico: novoHistorico
+      };
+      latestLiveSyncState.set(targetUserId, updatedPacket);
+      latestLiveSyncState.set("default", updatedPacket);
+      broadcastLiveSync(updatedPacket, targetUserId);
+      updatedLiveSync = true;
     }
 
     return res.json({
@@ -2112,6 +2136,7 @@ app.post("/api/superflash/sync", async (req, res) => {
             cardsDominados: Number(item.cardsDominados) || 0,
             estabilidadeMediaDias: Number(item.estabilidadeMediaDias) || 0,
             dificuldadeMedia: Number(item.dificuldadeMedia) || 0,
+            topicosL3: Array.isArray(item.topicosL3) ? item.topicosL3 : (mergedInventory[canonicalId]?.topicosL3 || []),
             updatedAt: nowMs
           };
         }
@@ -2232,6 +2257,97 @@ app.post("/api/superflash/sync", async (req, res) => {
       success: false,
       error: err.message || "Erro interno ao processar sincronização SuperFlash"
     });
+  }
+});
+
+// Endpoint para resetar exclusivamente as sessões de teste do SuperFlash
+app.post("/api/superflash/reset-sessions", limiter, async (req, res) => {
+  try {
+    const { userId = "default" } = req.body || {};
+    const targetUserId = String(userId || "default");
+    const existing = getExistingLiveState(targetUserId);
+
+    if (existing && Array.isArray(existing.historico)) {
+      const filtered = existing.historico.filter((h: any) => h.tipo !== 'Flashcards');
+      liveSyncRevision++;
+      const nowMs = Date.now();
+      const updatedPacket = {
+        ...existing,
+        type: "live_sync_update",
+        revision: liveSyncRevision,
+        serverNowMs: nowMs,
+        scope: "full",
+        isExplicitUserAction: true,
+        updatedAtMs: nowMs,
+        historico: filtered
+      };
+      latestLiveSyncState.set(targetUserId, updatedPacket);
+      latestLiveSyncState.set("default", updatedPacket);
+      broadcastLiveSync(updatedPacket, targetUserId);
+    }
+
+    if (supabaseUrl && supabaseAnonKey) {
+      try {
+        const validUserId = typeof userId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId) ? userId : null;
+        let query = supabase.from('historico_logs').delete().eq('tipo', 'Flashcards');
+        if (validUserId) query = query.eq('user_id', validUserId);
+        await query;
+      } catch (err: any) {
+        console.warn("[SuperFlash Reset] Erro ao deletar no Supabase:", err.message);
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: "Sessões de flashcards resetadas com sucesso no servidor."
+    });
+  } catch (e: any) {
+    return res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+// Endpoint com métricas e histórico da extensão do QConcursos
+app.get("/api/qconcursos/stats", async (req, res) => {
+  try {
+    const userId = String(req.query.userId || "default");
+    const existing = getExistingLiveState(userId);
+    const historico = Array.isArray(existing?.historico) ? existing.historico : [];
+
+    // Filtra logs de questões oriundas do QConcursos
+    const qcLogs = historico.filter((h: any) => 
+      h.tipo === 'Questões' && (
+        String(h.id).startsWith('qc_') || 
+        String(h.comentarios || '').toLowerCase().includes('qconcursos')
+      )
+    );
+
+    const totalQuestoes = qcLogs.reduce((acc: number, l: any) => acc + (Number(l.questoesResolvidas) || 1), 0);
+    const totalAcertos = qcLogs.reduce((acc: number, l: any) => acc + (Number(l.questoesAcertadas) || 0), 0);
+    const totalErros = qcLogs.reduce((acc: number, l: any) => acc + (Number(l.questoesErradas) || 0), 0);
+    const taxaAcerto = totalQuestoes > 0 ? Math.round((totalAcertos / totalQuestoes) * 100) : 0;
+
+    // Agrupamento por matéria
+    const porMateria: Record<string, { total: number; acertos: number; erros: number }> = {};
+    qcLogs.forEach((l: any) => {
+      const mat = l.materiaId || "geral";
+      if (!porMateria[mat]) porMateria[mat] = { total: 0, acertos: 0, erros: 0 };
+      porMateria[mat].total += (Number(l.questoesResolvidas) || 1);
+      porMateria[mat].acertos += (Number(l.questoesAcertadas) || 0);
+      porMateria[mat].erros += (Number(l.questoesErradas) || 0);
+    });
+
+    return res.json({
+      success: true,
+      totalQuestoes,
+      totalAcertos,
+      totalErros,
+      taxaAcerto,
+      totalLogs: qcLogs.length,
+      porMateria,
+      recentes: qcLogs.slice(-100).reverse()
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 

@@ -1,13 +1,126 @@
 <!doctype html>
-<html lang="en">
+<html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SuperEstrategico - Planejador de Estudos</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>TCU Auditor - Controle de Estudos</title>
+
+    <!-- PWA Primary Meta Tags -->
+    <meta name="description" content="Plataforma avançada de controle de estudos para Auditor Federal de Controle Externo do TCU" />
+    <meta name="theme-color" content="#0C0E12" />
+    <meta name="background-color" content="#0C0E12" />
+    <link rel="manifest" href="/manifest.json" />
+
+    <!-- Android / Chrome Standalone & WebAPK -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="application-name" content="Controle TCU" />
+    <meta name="format-detection" content="telephone=no" />
+
+    <!-- iOS / Safari Standalone -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Controle TCU" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+
+    <!-- Service Worker Registro Imediato, Auto-Update & PWA Install Prompt Capture -->
+    <script>
+      // Captura global do beforeinstallprompt antes de qualquer render React
+      window.__pwaDeferredPrompt = null;
+      window.addEventListener('beforeinstallprompt', function(e) {
+        e.preventDefault();
+        window.__pwaDeferredPrompt = e;
+        window.dispatchEvent(new CustomEvent('pwa-prompt-ready'));
+      });
+
+      if ('serviceWorker' in navigator && !location.host.includes(':5173')) {
+        var refreshingSW = false;
+        navigator.serviceWorker.addEventListener('controllerchange', function() {
+          if (refreshingSW) return;
+          refreshingSW = true;
+          window.location.reload();
+        });
+
+        var checkServerBundleVersion = function() {
+          fetch('/api/version?t=' + Date.now(), { cache: 'no-store' })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(info) {
+              if (!info || !info.bundleHash) return;
+              var scripts = document.querySelectorAll('script[src*="/assets/index-"]');
+              if (scripts.length > 0) {
+                var currentSrc = scripts[0].getAttribute('src') || '';
+                if (currentSrc && currentSrc.indexOf(info.bundleHash) === -1) {
+                  var reloadKey = 'tcu_pwa_reloaded_' + info.bundleHash;
+                  if (!sessionStorage.getItem(reloadKey)) {
+                    sessionStorage.setItem(reloadKey, '1');
+                    if ('caches' in window) {
+                      caches.keys().then(function(keys) {
+                        return Promise.all(keys.map(function(k) { return caches.delete(k); }));
+                      }).finally(function() {
+                        window.location.reload();
+                      });
+                    } else {
+                      window.location.reload();
+                    }
+                  }
+                }
+              }
+            })
+            .catch(function() {});
+        };
+
+        var registerSW = function() {
+          navigator.serviceWorker.register('/sw.js?v=10', { scope: '/', updateViaCache: 'none' })
+            .then(function(reg) {
+              console.log('[PWA] Service Worker registrado com escopo:', reg.scope);
+              reg.update().catch(function() {});
+              if (reg.waiting) {
+                reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+              }
+              reg.addEventListener('updatefound', function() {
+                var newWorker = reg.installing;
+                if (newWorker) {
+                  newWorker.addEventListener('statechange', function() {
+                    if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                      newWorker.postMessage({ type: 'SKIP_WAITING' });
+                    }
+                  });
+                }
+              });
+              checkServerBundleVersion();
+            })
+            .catch(function(err) {
+              console.warn('[PWA] Falha ao registrar Service Worker:', err);
+            });
+        };
+
+        document.addEventListener('visibilitychange', function() {
+          if (document.visibilityState === 'visible') {
+            navigator.serviceWorker.getRegistration().then(function(reg) {
+              if (reg) reg.update().catch(function() {});
+            });
+            checkServerBundleVersion();
+          }
+        });
+
+        if (document.readyState === 'complete' || document.readyState === 'interactive') {
+          registerSW();
+        } else {
+          window.addEventListener('DOMContentLoaded', registerSW);
+        }
+      }
+    </script>
+
+    <!-- Favicon -->
+    <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32x32.png" />
+    <link rel="alternate icon" href="/icons/favicon.svg" />
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-
