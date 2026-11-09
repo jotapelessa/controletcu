@@ -73,6 +73,27 @@ export default function EstatisticasDesempenho({
   // Meta de assertividade configurável pelo aluno (padrão 90% TCU, 95% para disciplinas nucleares CEX/AFO/AUD)
   const [metaAssertividade, setMetaAssertividade] = useState<number>(90);
 
+  // Inventário reativo sincronizado em tempo real do SuperFlash TCU (Moto G54 via Hub Local)
+  const [superflashInventory, setSuperflashInventory] = useState<Record<string, any>>(() => {
+    try {
+      const stored = localStorage.getItem('superflash_inventory');
+      return stored ? JSON.parse(stored) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    const handler = () => {
+      try {
+        const stored = localStorage.getItem('superflash_inventory');
+        if (stored) setSuperflashInventory(JSON.parse(stored));
+      } catch {}
+    };
+    window.addEventListener('superflash_inventory_updated', handler);
+    return () => window.removeEventListener('superflash_inventory_updated', handler);
+  }, []);
+
   // Ritmo semanal de aulas para projeção sincronizado (padrão: 284 aulas/semana)
   const [ritmoAulasSemana, setRitmoAulasSemana] = useState<number>(() => {
     const salvo = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_meta_aulas_semana') : null;
@@ -386,16 +407,7 @@ export default function EstatisticasDesempenho({
     let acertosFlash = 0;
     let tempoTotalMinutos = 0;
 
-    // Recupera inventário sincronizado do SuperFlash TCU
-    let rawInventory: Record<string, any> = {};
-    try {
-      const stored = localStorage.getItem('superflash_inventory');
-      if (stored) {
-        rawInventory = JSON.parse(stored);
-      }
-    } catch {
-      rawInventory = {};
-    }
+    const rawInventory: any = superflashInventory || {};
 
     const mapaPorMateria: { [matId: string]: { sessoes: number; minutos: number; acertos: number; totalQ: number; topicosSet: Set<string> } } = {};
 
@@ -432,9 +444,12 @@ export default function EstatisticasDesempenho({
       const taxa = dados.totalQ > 0 ? Math.round((dados.acertos / dados.totalQ) * 100) : 0;
       
       // Dados do inventário do SuperFlash TCU
-      const inv = rawInventory[mat.id] || rawInventory[mat.sigla] || rawInventory[mat.sigla.toLowerCase()] || {};
+      const inv = (Array.isArray(rawInventory)
+        ? rawInventory.find((x: any) => x.materiaId === mat.id || x.sigla === mat.sigla)
+        : (rawInventory[mat.id] || rawInventory[mat.sigla] || rawInventory[mat.sigla?.toLowerCase()])) || {};
+
       const totalCards = Number(inv.totalCards) || (dados.totalQ > 0 ? Math.max(dados.totalQ, 100) : 0);
-      const totalTopicos = Number(inv.totalTopicosL2) || (dados.topicosSet.size > 0 ? dados.topicosSet.size : (mat.aulas?.length || 0));
+      const totalTopicos = Number(inv.totalSubtopicosL3 || inv.totalTopicosL2) || (dados.topicosSet.size > 0 ? dados.topicosSet.size : (mat.aulas?.length || 0));
       const estabilidadeFSRS = inv.estabilidadeMediaDias 
         ? `${Number(inv.estabilidadeMediaDias).toFixed(1)}d`
         : (dados.sessoes > 0 ? `${(Math.min(30, 2 + dados.sessoes * 1.5)).toFixed(1)}d` : '—');
@@ -490,7 +505,7 @@ export default function EstatisticasDesempenho({
       totalTopicosL2Global,
       porMateria
     };
-  }, [materias, historico]);
+  }, [materias, historico, superflashInventory]);
 
   // =========================================================================
   // 4. SUBMISSÃO DO LANÇAMENTO MANUAL DE QUESTÕES
