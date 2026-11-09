@@ -6,6 +6,19 @@ export enum StatusAula {
   Concluido = 'Concluído'
 }
 
+export interface TopicoAula {
+  id: string;
+  ordem: number;
+  titulo: string;
+  paginaInicio?: number;
+  paginaFim?: number;
+  tags: string[];
+  concluido?: boolean;
+  questoesResolvidas?: number;
+  questoesAcertadas?: number;
+  questoesErradas?: number;
+}
+
 export interface Aula {
   id: string; // e.g., "DIR_CONST_00"
   numero: number; // e.g., 0, 1, 2...
@@ -19,6 +32,11 @@ export interface Aula {
   paginasTotais?: number;
   paginasLidas?: number;
   progressoPercentual?: number;
+  professor?: string;
+  modulo?: string;
+  topicos?: TopicoAula[];
+  tags?: string[];
+  sumarioRaw?: string;
 }
 
 export interface Materia {
@@ -76,6 +94,8 @@ export interface Simulado {
     }
   };
   observacoes?: string;
+  tempoGastoMinutos?: number;
+  realizado?: boolean;
 }
 
 export interface LogSessao {
@@ -83,15 +103,18 @@ export interface LogSessao {
   data: string;
   materiaId: string;
   aulaId: string;
+  topicoId?: string;
   duracaoMinutos: number;
   questoesResolvidas: number;
   questoesAcertadas: number;
   questoesErradas: number;
-  tipo: 'Teoria (PDF)' | 'Vídeo' | 'Questões' | 'Revisão' | 'Flashcards';
+  tipo: 'Teoria (PDF)' | 'Vídeo' | 'Questões' | 'Revisão' | 'Flashcards' | 'Discursiva/Redação';
   comentarios?: string;
   paginaParou?: number;
   paginasTotais?: number;
   progressoPercentual?: number;
+  topicosQuestoes?: Record<string, { acertos: number; erros: number; titulo?: string }>;
+  updatedAt?: string;
 }
 
 export interface LogSessaoBatchItem {
@@ -103,6 +126,7 @@ export interface LogSessaoBatchItem {
     paginasLidas?: number;
     paginasTotais?: number;
     progressoPercentual?: number;
+    topicos?: TopicoAula[];
   };
 }
 
@@ -123,4 +147,6 @@ export interface RedacaoCorrigida {
   texto: string;
   notaGlobal: string; // Ex: "15 / 20"
   correcaoRaw: string; // The full markdown response from Gemini with tags
+  materiaId?: string;
+  tempoGastoMinutos?: number;
 }
