@@ -4110,7 +4110,7 @@ export default function App() {
       
       {/* HEADER DE MARCA COMPREENSIVO (COMPACTO EM TELAS MOBILE PARA ACESSO AO CLOUD SYNC E MENU HAMBURGUER) */}
       <header className="block bg-[#0F172A] text-[#E2E8F0] border-b border-[#1E293B] shrink-0 sticky top-0 z-40 md:static" id="superestrategico-header-brand">
-        <div className="max-w-7xl mx-auto px-3 sm:px-4 py-2.5 md:py-5 flex flex-row justify-between items-center gap-2 sm:gap-4">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 lg:px-6 py-2.5 md:py-4 flex flex-row justify-between items-center gap-2 sm:gap-4">
           
           {/* Logo Brand */}
           <div className="flex items-center space-x-2.5 sm:space-x-3.5 min-w-0" id="brand-logo-area">
@@ -4392,7 +4392,7 @@ export default function App() {
 
       {/* PAINEL DE NAVEGAÇÃO DE PÁGINAS (TABS) - VISÍVEL APENAS EM DESKTOP/TABLET (EM MOBILE USAMOS A BARRA INFERIOR EXCLUSIVA) */}
       <nav className="hidden md:block bg-[#0C0E12] border-b border-[#1E293B] sticky top-0 z-40 w-full" id="superestrategico-navigation-rail" aria-label="Navegação principal">
-        <div className="w-full px-2 lg:px-4">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 lg:px-6">
           <div className="flex flex-nowrap items-center justify-between gap-1 py-1.5 w-full overflow-x-auto no-scrollbar scroll-smooth touch-pan-x" id="nav-group-scroll">
             
             <button
@@ -4577,7 +4577,7 @@ export default function App() {
         })()}
 
       {/* CORPO DA PÁGINA COM RENDERIZAÇÃO ANIMADA */}
-      <main className="flex-1 w-full max-w-full xl:max-w-7xl min-w-0 mx-auto px-3 sm:px-4 py-3 sm:py-8 pt-safe pb-safe-nav md:pb-8" id="superestrategico-content-viewport">
+      <main className="flex-1 w-full max-w-7xl min-w-0 mx-auto px-3 sm:px-4 lg:px-6 py-4 sm:py-6 pt-safe pb-safe-nav md:pb-8" id="superestrategico-content-viewport">
         <AnimatePresence mode="wait">
           <motion.div
             key={abaAtiva}
@@ -4744,7 +4744,7 @@ export default function App() {
 
       {/* FOOTER */}
       <footer className="bg-[#0C0E12] border-t border-[#1E293B] text-[#64748B] py-8 text-center text-[10px] sm:text-xs shrink-0 font-sans" id="superestrategico-footer">
-        <div className="max-w-7xl mx-auto px-4 space-y-2">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 lg:px-6 space-y-2">
           <p className="font-serif italic text-[#C5A059] text-base font-semibold tracking-wide">Plataforma de Alta Performance para Alunos do Estratégia Concursos</p>
           <p className="font-normal text-[#94A3B8]">Desenvolvido com foco no material programático do Estratégia Concursos e metodologia de ciclos integrados com revisões científicas espaçadas.</p>
           <p className="font-mono text-[9px] text-[#64748B] mt-2">© 2026 TCU Auditor Planner - Conteúdo 100% persistido e criptografado localmente no navegador.</p>

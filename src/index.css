@@ -129,6 +129,42 @@ body {
 }
 
 /* ACH-39: Estilos e Regras de Impressão e Exportação em PDF (@media print) */
+/* ============================================================================
+   TCU AUDITOR — DESIGN SYSTEM & GRID PADRÃO GLOBAL (OPÇÃO A: OPERACIONAL/DENSO)
+   Unifica raios de borda, alinhamento tabular de números e simetria de cards
+   em todas as 12 abas sem alterar a estrutura funcional do Desktop.
+   ============================================================================ */
+:root {
+  --tcu-radius-card: 0.75rem;    /* 12px — cards principais */
+  --tcu-radius-control: 0.5rem;  /* 8px — subcards, inputs, botões */
+  --tcu-border-subtle: #1E293B;
+}
+
+#superestrategico-content-viewport .font-mono,
+#superestrategico-content-viewport table td,
+#superestrategico-content-viewport table th {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Padronização de raios em superfícies de card (#0F172A) e subcards (#0C0E12) nas 12 abas */
+#superestrategico-content-viewport .bg-\[\#0F172A\].border.rounded {
+  border-radius: var(--tcu-radius-card);
+}
+
+#superestrategico-content-viewport .bg-\[\#0C0E12\].border.rounded {
+  border-radius: var(--tcu-radius-control);
+}
+
+/* Simetria vertical de linhas em grids de cards */
+#superestrategico-content-viewport > div > .grid,
+#superestrategico-content-viewport .grid.md\:grid-cols-2,
+#superestrategico-content-viewport .grid.md\:grid-cols-3,
+#superestrategico-content-viewport .grid.md\:grid-cols-4,
+#superestrategico-content-viewport .grid.lg\:grid-cols-3,
+#superestrategico-content-viewport .grid.lg\:grid-cols-4 {
+  align-items: stretch;
+}
+
 @media print {
   @page {
     margin: 1.5cm;
