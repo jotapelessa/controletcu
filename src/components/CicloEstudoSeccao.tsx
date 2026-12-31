@@ -2515,7 +2515,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, simulado
                               <div className="flex items-center gap-1.5 truncate">
                                 <span className="text-slate-300 truncate">
                                   {tlItem.ultimaAulaEstudada
-                                    ? `Aula ${tlItem.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} (${tlItem.ultimaAulaEstudada.aula.titulo})`
+                                    ? `Aula ${tlItem.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} (${tlItem.ultimaAulaEstudada.aula.titulo.replace(/^((?:Aula\s*\d+)\s*[-–:]\s*)+/i, '').trim() || tlItem.ultimaAulaEstudada.aula.titulo})`
                                     : 'Nenhuma (iniciando Aula 00)'}
                                 </span>
                                 {tlItem.ultimaAulaEstudada?.aula?.topicos && tlItem.ultimaAulaEstudada.aula.topicos.length > 0 && (
@@ -2530,7 +2530,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, simulado
                               <div className="flex items-center gap-1.5 truncate">
                                 <span className="text-white font-semibold truncate">
                                   {tlItem.aulaAtual
-                                    ? `Aula ${tlItem.aulaAtual.numero.toString().padStart(2, '0')} - ${tlItem.aulaAtual.titulo}`
+                                    ? `Aula ${tlItem.aulaAtual.numero.toString().padStart(2, '0')} - ${tlItem.aulaAtual.titulo.replace(/^((?:Aula\s*\d+)\s*[-–:]\s*)+/i, '').trim() || tlItem.aulaAtual.titulo}`
                                     : 'Edital Concluído'}
                                 </span>
                                 {tlItem.aulaAtual?.topicos && tlItem.aulaAtual.topicos.length > 0 && (
@@ -2545,7 +2545,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, simulado
                               <div className="flex items-center gap-1.5 truncate">
                                 <span className="text-slate-400 truncate">
                                   {tlItem.proximaAulaFutura
-                                    ? `Aula ${tlItem.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${tlItem.proximaAulaFutura.titulo}`
+                                    ? `Aula ${tlItem.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${tlItem.proximaAulaFutura.titulo.replace(/^((?:Aula\s*\d+)\s*[-–:]\s*)+/i, '').trim() || tlItem.proximaAulaFutura.titulo}`
                                     : 'Última aula da disciplina'}
                                 </span>
                                 {tlItem.proximaAulaFutura?.topicos && tlItem.proximaAulaFutura.topicos.length > 0 && (
@@ -2642,7 +2642,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, simulado
                         <option value="" disabled>+ Incluir Outra Aula ao Foco...</option>
                         {aulasNaoIncluidas.map(a => (
                           <option key={a.id} value={a.id} className="bg-[#0F172A] text-white">
-                            + Aula {a.numero.toString().padStart(2, '0')} - {a.titulo}
+                            + Aula {a.numero.toString().padStart(2, '0')} - {a.titulo.replace(/^((?:Aula\s*\d+)\s*[-–:]\s*)+/i, '').trim() || a.titulo}
                           </option>
                         ))}
                       </select>

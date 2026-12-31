@@ -4143,7 +4143,7 @@ export default function App() {
                     <div className={`w-1.5 h-1.5 rounded-full shrink-0 animate-pulse ${syncError ? 'bg-rose-400' : 'bg-emerald-400'}`} />
                     <div className="text-right">
                       <span className={`text-[9px] block font-mono uppercase tracking-wider ${syncError ? 'text-rose-400' : 'text-emerald-400'}`}>{syncError ? 'Sync Erro' : 'Nuvem Ativa'}</span>
-                      <span className="text-[10px] text-[#94A3B8] font-mono truncate max-w-[130px] block">{userSession.user?.email}</span>
+                      <span className="text-[10px] text-[#94A3B8] font-mono truncate max-w-[190px] block" title={userSession.user?.email || ''}>{userSession.user?.email}</span>
                     </div>
                     <button
                       onClick={handleForcarSincronismoCloud}
