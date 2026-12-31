@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Simulador de Resolução QConcursos (3 Questões)</title>
+  <link rel="stylesheet" href="content/styles.css">
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 30px; margin: 0; }
+    .container { max-width: 800px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+    .js-question-item { background: #1e293b; border: 1px solid #334155; padding: 24px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.3); }
+    .q-breadcrumb { font-size: 13px; color: #94a3b8; margin-bottom: 12px; }
+    .q-breadcrumb a { color: #38bdf8; text-decoration: none; }
+    .q-title { font-size: 16px; font-weight: bold; margin-bottom: 12px; color: #f1f5f9; }
+    .q-text { font-size: 14px; line-height: 1.6; color: #cbd5e1; margin-bottom: 16px; }
+    .q-options { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+    .q-option { display: flex; align-items: center; gap: 8px; background: #0f172a; border: 1px solid #334155; padding: 10px 14px; border-radius: 8px; cursor: pointer; }
+    .js-answer-btn { background: #0284c7; color: #fff; font-weight: bold; padding: 10px 20px; border: none; border-radius: 8px; cursor: pointer; transition: background 0.2s; }
+    .js-answer-btn:hover { background: #0369a1; }
+    .feedback-box { margin-top: 14px; padding: 12px; border-radius: 8px; font-weight: bold; display: none; }
+    .q-feedback-correct { background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.4); display: block; }
+    .q-feedback-incorrect { background: rgba(244, 63, 94, 0.2); color: #f43f5e; border: 1px solid rgba(244, 63, 94, 0.4); display: block; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1 style="color: #38bdf8; font-size: 20px;">TCU Auditor — Simulador de Resoluções QConcursos (v2.3.0)</h1>
+      <p style="color: #94a3b8; font-size: 13px;">Teste de captura contínua e sequencial de 3 questões com botões nativos do QConcursos.</p>
+    </header>
+
+    <!-- QUESTÃO 1: CEX - ACERTO (Botão real do QConcursos) -->
+    <article class="js-question-item" data-question-id="Q3058214">
+      <div class="q-breadcrumb">
+        <ol class="text-muted-foreground" style="display:flex; gap:6px; list-style:none; padding:0; margin:0;">
+          <li><a href="#">Controle Externo</a></li> &gt; 
+          <li><a href="#">Tribunal de Contas da União - Competências</a></li>
+        </ol>
+      </div>
+      <div class="q-title">Questão Q3058214 — CEBRASPE (2024)</div>
+      <div class="q-text">
+        Julgue o item a seguir: O Tribunal de Contas da União possui competência privativa para apreciar as contas prestadas anualmente pelo Presidente da República, mediante parecer prévio a ser emitido no prazo de sessenta dias.
+      </div>
+      <div class="q-options">
+        <label class="q-option"><input type="radio" name="opt_q1" value="C" checked> Certo</label>
+        <label class="q-option"><input type="radio" name="opt_q1" value="E"> Errado</label>
+      </div>
+      <div class="js-question-actions">
+        <button type="button" class="js-answer-btn btn btn-primary" role="button" data-question-id="3058214" data-discipline="Controle Externo" id="btn-q1">Responder</button>
+      </div>
+      <div class="feedback-box" id="feedback-q1">Parabéns, você acertou!</div>
+    </article>
+
+    <!-- QUESTÃO 2: AFO - ERRO (Botão real do QConcursos) -->
+    <article class="js-question-item" data-question-id="Q1988331">
+      <div class="q-breadcrumb">
+        <ol class="text-muted-foreground" style="display:flex; gap:6px; list-style:none; padding:0; margin:0;">
+          <li><a href="#">Administração Financeira e Orçamentária</a></li> &gt; 
+          <li><a href="#">Princípios Orçamentários</a></li>
+        </ol>
+      </div>
+      <div class="q-title">Questão Q1988331 — FGV (2024)</div>
+      <div class="q-text">
+        O princípio da exclusividade veda que a Lei Orçamentária Anual contenha dispositivo estranho à previsão da receita e à fixação da despesa, não admitindo exceção relativa à autorização para abertura de créditos suplementares.
+      </div>
+      <div class="q-options">
+        <label class="q-option"><input type="radio" name="opt_q2" value="C" checked> Certo</label>
+        <label class="q-option"><input type="radio" name="opt_q2" value="E"> Errado</label>
+      </div>
+      <div class="js-question-actions">
+        <button type="button" class="js-answer-btn btn btn-primary" role="button" data-question-id="1988331" data-discipline="Administração Financeira e Orçamentária" id="btn-q2">Responder</button>
+      </div>
+      <div class="feedback-box" id="feedback-q2">Você errou! Resposta incorreta.</div>
+    </article>
+
+    <!-- QUESTÃO 3: DIR CONSTITUCIONAL - ACERTO (Botão real do QConcursos) -->
+    <article class="js-question-item" data-question-id="Q1849201">
+      <div class="q-breadcrumb">
+        <ol class="text-muted-foreground" style="display:flex; gap:6px; list-style:none; padding:0; margin:0;">
+          <li><a href="#">Direito Constitucional</a></li> &gt; 
+          <li><a href="#">Artigo 5º - Direitos Individuais</a></li>
+        </ol>
+      </div>
+      <div class="q-title">Questão Q1849201 — CEBRASPE (2024)</div>
+      <div class="q-text">
+        É plena a liberdade de associação para fins lícitos, vedada a de caráter paramilitar.
+      </div>
+      <div class="q-options">
+        <label class="q-option"><input type="radio" name="opt_q3" value="C" checked> Certo</label>
+        <label class="q-option"><input type="radio" name="opt_q3" value="E"> Errado</label>
+      </div>
+      <div class="js-question-actions">
+        <button type="button" class="js-answer-btn btn btn-primary" role="button" data-question-id="1849201" data-discipline="Direito Constitucional" id="btn-q3">Responder</button>
+      </div>
+      <div class="feedback-box" id="feedback-q3">Parabéns, você acertou!</div>
+    </article>
+  </div>
+
+  <script>
+    document.getElementById('btn-q1').addEventListener('click', function() {
+      this.setAttribute('disabled', 'disabled');
+      document.getElementById('feedback-q1').className = 'feedback-box q-feedback-correct';
+    });
+    document.getElementById('btn-q2').addEventListener('click', function() {
+      this.setAttribute('disabled', 'disabled');
+      document.getElementById('feedback-q2').className = 'feedback-box q-feedback-incorrect';
+    });
+    document.getElementById('btn-q3').addEventListener('click', function() {
+      this.setAttribute('disabled', 'disabled');
+      document.getElementById('feedback-q3').className = 'feedback-box q-feedback-correct';
+    });
+  </script>
+</body>
+</html>

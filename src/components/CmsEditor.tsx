@@ -127,7 +127,7 @@ export default function CmsEditor({ initialContent, onSave, loading }: CmsEditor
   return (
     <form onSubmit={handleSubmit} className="space-y-6 animate-fade-in" id="cms-editor-subform">
       {/* Menu de Sub-abas Horizontais */}
-      <div className="flex flex-wrap border-b border-[#1E293B] gap-1.5 pb-2">
+      <div className="flex flex-nowrap sm:flex-wrap overflow-x-auto no-scrollbar whitespace-nowrap border-b border-[#1E293B] gap-1.5 pb-2 touch-pan-x w-full">
         {[
           { id: 'geral', label: '1. Geral & Hero' },
           { id: 'funcionalidades', label: '2. Recursos Bento' },
@@ -139,7 +139,7 @@ export default function CmsEditor({ initialContent, onSave, loading }: CmsEditor
             key={tab.id}
             type="button"
             onClick={() => setCmsSubTab(tab.id as any)}
-            className={`px-3 py-1.5 rounded text-[11px] font-mono font-bold transition-all cursor-pointer ${
+            className={`px-3 py-2 sm:py-1.5 rounded text-[11px] font-mono font-bold transition-all cursor-pointer shrink-0 min-h-[38px] sm:min-h-0 flex items-center ${
               cmsSubTab === tab.id
                 ? 'bg-[#C5A059]/20 border border-[#C5A059] text-[#C5A059]'
                 : 'border border-transparent text-[#64748B] hover:text-[#E2E8F0] hover:bg-[#1E293B]/45'
@@ -203,7 +203,7 @@ export default function CmsEditor({ initialContent, onSave, loading }: CmsEditor
             />
           </div>
 
-          <div className="w-64 space-y-1">
+          <div className="w-full max-w-xs space-y-1">
             <div className="flex justify-between items-baseline">
               <label className="text-[10px] font-mono text-[#64748B] uppercase block">Texto do Botão de Ação:</label>
               <span className="text-[8px] text-[#64748B] font-mono">{(localContent.heroBtnText || '').length}/30</span>
@@ -542,7 +542,7 @@ export default function CmsEditor({ initialContent, onSave, loading }: CmsEditor
         <button
           type="submit"
           disabled={loading}
-          className="px-6 py-3 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-extrabold text-xs uppercase tracking-widest flex items-center gap-2 rounded cursor-pointer transition-all disabled:opacity-50 shadow-md shadow-[#C5A059]/10 hover:scale-[1.01] active:scale-[0.99]"
+          className="w-full sm:w-auto px-6 py-3 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-extrabold text-xs uppercase tracking-widest flex items-center justify-center gap-2 rounded cursor-pointer transition-all disabled:opacity-50 shadow-md shadow-[#C5A059]/10 hover:scale-[1.01] active:scale-[0.99] min-h-[44px]"
         >
           <Save size={14} /> {loading ? "Gravando..." : "Salvar Alterações no CMS"}
         </button>

@@ -68,13 +68,24 @@ function extrairTokens(texto) {
 function identificarMateria(disciplinaQC, customSyllabus) {
   const syllabus = customSyllabus || (typeof TCU_SYLLABUS !== 'undefined' ? TCU_SYLLABUS : []);
   const limpo = normalizarTexto(disciplinaQC);
-  
-  // Ordenar chaves por comprimento decrescente para que termos específicos (ex: 'direito processual civil')
-  // sejam checados antes de termos curtos e genéricos (ex: 'civil')
-  const entradasOrdenadas = Object.entries(MATERIAS_MAP).sort((a, b) => b[0].length - a[0].length);
+  if (!limpo || limpo.length < 2 || limpo === 'geral') return null;
 
+  // 1. Match exato
+  for (const [chave, idMateria] of Object.entries(MATERIAS_MAP)) {
+    if (limpo === normalizarTexto(chave)) {
+      return syllabus.find(m => m.id === idMateria) || null;
+    }
+  }
+
+  if (limpo.length < 3) return null;
+
+  // 2. Match parcial com word-boundary (termos mais longos primeiro)
+  const entradasOrdenadas = Object.entries(MATERIAS_MAP).sort((a, b) => b[0].length - a[0].length);
   for (const [chave, idMateria] of entradasOrdenadas) {
-    if (limpo.includes(normalizarTexto(chave))) {
+    const normChave = normalizarTexto(chave);
+    if (normChave.length < 3) continue;
+    const escaped = normChave.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`).test(limpo)) {
       return syllabus.find(m => m.id === idMateria) || null;
     }
   }

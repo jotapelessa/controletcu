@@ -1,5 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Materia, LogSessao } from '../types';
+import { calcularMetricasConsolidadas, obterMetricasReconciliadasAula } from '../utils/metricasConsolidadas';
+import { formatarDataBrasilia } from '../utils/dateUtils';
+import { casarMateriaLog, isLogTcuLocal } from '../utils/historicoMerger';
+import { obterMetaSemanalHoras, obterMetaDiariaHoras } from '../utils/cronogramaUtils';
 import { 
   BookOpen, 
   CheckCircle, 
@@ -19,31 +22,153 @@ import {
   ChevronRight,
   ArrowLeft,
   Search,
-  Filter
+  Filter,
+  Edit2,
+  Trash2,
+  Check,
+  X,
+  BookMarked
 } from 'lucide-react';
+
+import { Materia, LogSessao, Simulado, RedacaoCorrigida } from '../types';
+import GuiaEstudos from './GuiaEstudos';
 
 interface StatsProps {
   materias: Materia[];
   historico: LogSessao[];
+  simulados?: Simulado[];
+  redacoes?: RedacaoCorrigida[];
   onSelectMateria: (materiaId: string) => void;
   inicialMostrarHistorico?: boolean;
   onToggleHistorico?: (aberto: boolean) => void;
+  onReiniciarCicloAulas?: () => void;
+  onEditarLog?: (logId: string, updates: Partial<LogSessao>) => void;
+  onExcluirLog?: (logId: string) => void;
+  onLimparHistoricoMateria?: (materiaId: string) => Promise<void> | void;
+  inicialMostrarGuia?: boolean;
+  onToggleGuia?: (aberto: boolean) => void;
 }
 
-export default function DashboardStats({ materias, historico, onSelectMateria, inicialMostrarHistorico = false, onToggleHistorico }: StatsProps) {
+export default function DashboardStats({ 
+  materias, 
+  historico, 
+  simulados = [], 
+  redacoes = [], 
+  onSelectMateria, 
+  inicialMostrarHistorico = false, 
+  onToggleHistorico, 
+  onReiniciarCicloAulas,
+  onEditarLog,
+  onExcluirLog,
+  onLimparHistoricoMateria,
+  inicialMostrarGuia = false,
+  onToggleGuia
+}: StatsProps) {
+  // Estado para Edição Inline de Log no Histórico
+  const [logEmEdicaoId, setLogEmEdicaoId] = useState<string | null>(null);
+  const [editDuracaoMin, setEditDuracaoMin] = useState<number>(0);
+  const [editQAcertos, setEditQAcertos] = useState<number>(0);
+  const [editQErros, setEditQErros] = useState<number>(0);
+  const [editQResolv, setEditQResolv] = useState<number>(0);
+  const [editComentarios, setEditComentarios] = useState<string>('');
   // --- 1. ESTADOS DO TIMER DA PROVA & PROJEÇÃO ---
   const [dataProva, setDataProva] = useState<string>(() => {
-    return localStorage.getItem('superestrategico_data_prova') || '2026-10-18T13:00:00';
+    return localStorage.getItem('superestrategico_data_prova') || '2027-06-29T13:00:00';
   });
   const [showEditDate, setShowEditDate] = useState(false);
   const [tempDate, setTempDate] = useState(dataProva.split('T')[0]);
   const [countdownStr, setCountdownStr] = useState('');
   
-  // Meta de aulas concluídas por semana para simulação (padrão: 6 aulas)
+  // Meta de aulas concluídas por semana para simulação (padrão: 6 aulas/semana, blindada contra zero ou nulo)
   const [metaAulasSemana, setMetaAulasSemana] = useState<number>(() => {
     const saved = localStorage.getItem('superestrategico_meta_aulas_semana');
-    return saved ? parseInt(saved) : 6;
+    return Math.max(1, Number(saved) || 6);
   });
+
+  // Ciclos completos do edital fechados persistidos na nuvem/localStorage (padrão 0)
+  const [ciclosFechadosBase, setCiclosFechadosBase] = useState<number>(() => {
+    const saved = localStorage.getItem('superestrategico_edital_ciclos_fechados');
+    return saved ? parseInt(saved, 10) : 0;
+  });
+  const [metaPadrao, setMetaPadrao] = useState<number>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_meta_assertividade') : null;
+      const parsed = saved ? Number(saved) : NaN;
+      return Number.isFinite(parsed) && parsed >= 50 && parsed <= 100 ? Math.round(parsed) : 90;
+    } catch {
+      return 90;
+    }
+  });
+  const [planejamentoTick, setPlanejamentoTick] = useState<number>(0);
+  const [limiteLogsVisiveis, setLimiteLogsVisiveis] = useState<number>(100);
+
+  // Reatividade em tempo real às atualizações remotas de configurações (Cross-Device)
+  useEffect(() => {
+    const handleRemoteUpdate = () => {
+      setPlanejamentoTick(t => t + 1);
+      const savedData = localStorage.getItem('superestrategico_data_prova');
+      if (savedData && savedData !== dataProva) {
+        setDataProva(savedData);
+        setTempDate(savedData.split('T')[0]);
+      }
+      const savedMeta = localStorage.getItem('superestrategico_meta_aulas_semana');
+      if (savedMeta !== null) {
+        const parsed = Math.max(1, Number(savedMeta) || 6);
+        if (parsed !== metaAulasSemana) {
+          setMetaAulasSemana(parsed);
+        }
+      }
+      const savedCiclos = localStorage.getItem('superestrategico_edital_ciclos_fechados');
+      if (savedCiclos) {
+        const parsedCiclos = parseInt(savedCiclos, 10);
+        if (!isNaN(parsedCiclos) && parsedCiclos !== ciclosFechadosBase) {
+          setCiclosFechadosBase(parsedCiclos);
+        }
+      }
+      const savedMetaAssert = localStorage.getItem('superestrategico_meta_assertividade');
+      if (savedMetaAssert !== null) {
+        const parsedAssert = Number(savedMetaAssert);
+        if (Number.isFinite(parsedAssert) && parsedAssert >= 50 && parsedAssert <= 100) {
+          const roundedAssert = Math.round(parsedAssert);
+          if (roundedAssert !== metaPadrao) {
+            setMetaPadrao(roundedAssert);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('superestrategico_planejamento_updated', handleRemoteUpdate);
+    window.addEventListener('superestrategico_dashboard_config_updated', handleRemoteUpdate);
+    window.addEventListener('superestrategico_config_updated', handleRemoteUpdate);
+    window.addEventListener('superestrategico_remote_sync', handleRemoteUpdate);
+    return () => {
+      window.removeEventListener('superestrategico_planejamento_updated', handleRemoteUpdate);
+      window.removeEventListener('superestrategico_dashboard_config_updated', handleRemoteUpdate);
+      window.removeEventListener('superestrategico_config_updated', handleRemoteUpdate);
+      window.removeEventListener('superestrategico_remote_sync', handleRemoteUpdate);
+    };
+  }, [dataProva, metaAulasSemana, ciclosFechadosBase, metaPadrao]);
+
+  const handleIncrementarCicloEdital = () => {
+    const confirmar = typeof window !== 'undefined'
+      ? window.confirm("Parabéns pelo fechamento de 100% do Edital do TCU! 🎉\n\nDeseja registrar +1 ciclo e reiniciar os status das aulas para 'Não Iniciado' para o próximo ciclo? (Todo o seu histórico de horas, sessões e questões será 100% preservado!)")
+      : true;
+
+    if (!confirmar) return;
+
+    const novoCiclo = ciclosFechadosBase + 1;
+    setCiclosFechadosBase(novoCiclo);
+    localStorage.setItem('superestrategico_edital_ciclos_fechados', novoCiclo.toString());
+    window.dispatchEvent(new Event('superestrategico_config_updated'));
+    window.dispatchEvent(new CustomEvent('superestrategico_dashboard_config_updated', {
+      detail: { edital_ciclos_fechados: novoCiclo }
+    }));
+    window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
+
+    if (onReiniciarCicloAulas) {
+      onReiniciarCicloAulas();
+    }
+  };
 
   // --- ESTADOS DO HISTÓRICO EXPANDIDO ---
   const [mostrarHistoricoCompleto, setMostrarHistoricoCompleto] = useState(inicialMostrarHistorico);
@@ -57,9 +182,23 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
     onToggleHistorico?.(aberto);
   };
 
+  // --- SUBVISÃO DO GUIA DE ESTUDOS (sem aba no menu, rota /guia) ---
+  const [mostrarGuia, setMostrarGuia] = useState(inicialMostrarGuia);
+
+  useEffect(() => {
+    setMostrarGuia(inicialMostrarGuia);
+  }, [inicialMostrarGuia]);
+
+  const alternarGuia = (aberto: boolean) => {
+    setMostrarGuia(aberto);
+    onToggleGuia?.(aberto);
+  };
+
   const [abaHistorico, setAbaHistorico] = useState<'semanas' | 'materias' | 'logs'>('semanas');
   const [materiaFiltro, setMateriaFiltro] = useState<string>('all');
   const [tipoFiltro, setTipoFiltro] = useState<string>('all');
+  const [buscaLog, setBuscaLog] = useState<string>('');
+  const [isLimpandoMateria, setIsLimpandoMateria] = useState<boolean>(false);
 
   // Atualizar contagem regressiva ao vivo
   useEffect(() => {
@@ -91,135 +230,80 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
     setDataProva(novaDataComHora);
     localStorage.setItem('superestrategico_data_prova', novaDataComHora);
     setShowEditDate(false);
+    window.dispatchEvent(new Event('superestrategico_config_updated'));
+    window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
   };
 
   const handleSalvarMetaAulas = (val: number) => {
-    setMetaAulasSemana(val);
-    localStorage.setItem('superestrategico_meta_aulas_semana', val.toString());
+    const safeVal = Math.max(1, Number(val) || 6);
+    setMetaAulasSemana(safeVal);
+    localStorage.setItem('superestrategico_meta_aulas_semana', safeVal.toString());
+    window.dispatchEvent(new Event('superestrategico_config_updated'));
+    window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
   };
 
-  // --- 2. CÁLCULO DE ESTATÍSTICAS GERAIS ---
-  let totalHoras = 0;
-  let totalQuestoes = 0;
-  let totalAcertos = 0;
-  let totalErros = 0;
-
-  // Total de aulas e concluídas
-  let totalAulas = 0;
-  let concluidasAulas = 0;
-
-  const materiasPerformance = materias.map(m => {
-    let horas = 0;
-    let questoes = 0;
-    let acertos = 0;
-    let erros = 0;
-    
-    m.aulas.forEach(a => {
-      totalAulas++;
-      if (a.status === 'Concluído') concluidasAulas++;
-      
-      questoes += (a.questoesResolvidas || 0);
-      acertos += (a.questoesAcertadas || 0);
-      erros += (a.questoesErradas || 0);
-      horas += (a.horasEstudadas || 0);
-    });
-
-    const histMateria = historico.filter(h => h.materiaId === m.id);
-    const mHorasHist = histMateria.reduce((acc, curr) => acc + (curr.duracaoMinutos / 60), 0);
-    const mQuestHist = histMateria.reduce((acc, curr) => acc + (curr.questoesResolvidas || 0), 0);
-    const mAcertHist = histMateria.reduce((acc, curr) => acc + (curr.questoesAcertadas || 0), 0);
-    const mErrHist = histMateria.reduce((acc, curr) => acc + (curr.questoesErradas || 0), 0);
-
-    return {
-      id: m.id,
-      nome: m.nome,
-      sigla: m.sigla,
-      cor: m.cor,
-      horas: Math.max(horas, mHorasHist),
-      questoes: Math.max(questoes, mQuestHist),
-      acertos: Math.max(acertos, mAcertHist),
-      erros: Math.max(erros, mErrHist),
-      aulasQuantidade: m.aulas.length,
-      aulasConcluidas: m.aulas.filter(a => a.status === 'Concluído').length,
-      metaAcertos: m.metaAcertos !== undefined ? m.metaAcertos : (['CEX', 'AFO', 'AUD'].includes(m.sigla) ? 95 : 90),
-      // Contagem de ciclos da matéria (mínimo de estudos/revisões entre todas as aulas)
-      ciclosContagem: m.aulas.length > 0
-        ? Math.min(...m.aulas.map(aula => histMateria.filter(h => h.aulaId === aula.id).length))
-        : 0
-    };
-  });
-
-  materiasPerformance.forEach(m => {
-    totalHoras += m.horas;
-    totalQuestoes += m.questoes;
-    totalAcertos += m.acertos;
-    totalErros += m.erros;
-  });
-
-  const percentualGeralAcertos = totalQuestoes > 0 
-    ? Math.round((totalAcertos / totalQuestoes) * 100) 
-    : 0;
-
-  const percentualEdital = totalAulas > 0 
-    ? Math.round((concluidasAulas / totalAulas) * 100) 
-    : 0;
-
-  // --- 3. REPARTIÇÃO INTEGRAL DE TEMPO (Hoje, Semana, Mês) ---
-  const agora = new Date();
-  const hojeStr = agora.toISOString().split('T')[0];
-  const seteDiasAtras = new Date(agora.getTime() - 7 * 24 * 60 * 60 * 1000);
-  const trintaDiasAtras = new Date(agora.getTime() - 30 * 24 * 60 * 60 * 1000);
-
-  let horasHoje = 0;
-  let horasSemana = 0;
-  let horasMes = 0;
-
-  let questoesHoje = 0;
-  let acertosHoje = 0;
-  let questoesSemana = 0;
-  let acertosSemana = 0;
-
-  historico.forEach(log => {
-    const dataLog = new Date(log.data);
-    const logH = log.duracaoMinutos / 60;
-    
-    // Hoje
-    if (log.data.substring(0, 10) === hojeStr) {
-      horasHoje += logH;
-      questoesHoje += log.questoesResolvidas;
-      acertosHoje += log.questoesAcertadas;
+  const listaRedacoes = (redacoes && redacoes.length > 0) ? redacoes : (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_redacoes_historico') : null;
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
     }
-    // Semana (últimos 7 dias)
-    if (dataLog >= seteDiasAtras) {
-      horasSemana += logH;
-      questoesSemana += log.questoesResolvidas;
-      acertosSemana += log.questoesAcertadas;
-    }
-    // Mês (últimos 30 dias)
-    if (dataLog >= trintaDiasAtras) {
-      horasMes += logH;
-    }
-  });
+  })();
 
-  const percentualAcertosSemana = questoesSemana > 0 ? Math.round((acertosSemana / questoesSemana) * 100) : 0;
+  const metricasConsolidadas = calcularMetricasConsolidadas(materias, historico, { ciclosFechadosBase, metaPadrao }, simulados, listaRedacoes);
 
-  // --- 4. VELOCIDADE DE CONCLUSÃO DO EDITAL (REAL VS SIMULADO) ---
-  // Aulas concluídas nos últimos 7 dias
-  let concluidoNaSemanaReal = 0;
-  materias.forEach(m => {
-    m.aulas.forEach(a => {
-      if (a.status === 'Concluído' && a.dataConclusao) {
-        const cDate = new Date(a.dataConclusao);
-        if (cDate >= seteDiasAtras) {
-          concluidoNaSemanaReal++;
-        }
-      }
-    });
-  });
+  const {
+    totalHoras,
+    totalQuestoes,
+    totalAcertos,
+    totalErros,
+    taxaAcertoGeral: percentualGeralAcertos
+  } = metricasConsolidadas.geral;
+
+  const {
+    totalAulas,
+    aulasConcluidas: concluidasAulas,
+    percentualConcluido: percentualEdital,
+    vezesEditalCiclado
+  } = metricasConsolidadas.edital;
+
+  const materiasPerformance = metricasConsolidadas.porMateria;
+
+  const horasHoje = metricasConsolidadas.periodizadas.hoje.horas;
+  const questoesHoje = metricasConsolidadas.periodizadas.hoje.questoes;
+  const acertosHoje = metricasConsolidadas.periodizadas.hoje.acertos;
+
+  const horasSemana = metricasConsolidadas.periodizadas.ultimos7Dias.horas;
+  const questoesSemana = metricasConsolidadas.periodizadas.ultimos7Dias.questoes;
+  const acertosSemana = metricasConsolidadas.periodizadas.ultimos7Dias.acertos;
+  const percentualAcertosSemana = metricasConsolidadas.periodizadas.ultimos7Dias.taxaAcerto;
+
+  const horasMes = metricasConsolidadas.periodizadas.ultimos30Dias.horas;
+
+  // ACH-F6-07 & ACH-F7-02: Denominadores dinâmicos para barras de Horas Periodizadas sincronizados com o Cronograma Semanal
+  const planejamentoSalvo = React.useMemo(() => {
+    try {
+      if (typeof window === 'undefined') return null;
+      const raw =
+        localStorage.getItem('superestrategico_planejamento_semanal') ||
+        localStorage.getItem('superestrategico_planejamento_semanal_v1');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }, [historico, planejamentoTick]);
+  const metaSemanalHorasBarra = Math.max(1, obterMetaSemanalHoras(planejamentoSalvo));
+  const metaDiariaHorasBarra = Math.max(0.5, obterMetaDiariaHoras(planejamentoSalvo));
+  const metaMensalHorasBarra = Math.max(4, Number(((metaSemanalHorasBarra / 7) * 30).toFixed(1)));
+
+  // --- 4. VELOCIDADE DE CONCLUSÃO DO EDITAL (META ESCOLHIDA VS RITMO REAL DE REFERÊNCIA) ---
+  // Aulas concluídas nos últimos 7 dias via SSOT canônico (metricasConsolidadas)
+  const concluidoNaSemanaReal = metricasConsolidadas.ritmo.aulasConcluidasUltimos7Dias;
 
   const aulasRestantes = Math.max(0, totalAulas - concluidasAulas);
 
-  // Projeção baseada em Ritmo Real dos últimos 7 dias
+  // Projeção baseada em Ritmo Real dos últimos 7 dias (referência/comparação)
   const semanasFaltantesReal = concluidoNaSemanaReal > 0 ? (aulasRestantes / concluidoNaSemanaReal) : 0;
   const mesesFaltantesReal = semanasFaltantesReal / 4.345;
   const dataEstimadaEditalReal = new Date();
@@ -227,39 +311,43 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
     dataEstimadaEditalReal.setDate(dataEstimadaEditalReal.getDate() + Math.round(semanasFaltantesReal * 7));
   }
 
-  // Projeção baseada em Ritmo Simulado
-  const semanasFaltantesSimulado = metaAulasSemana > 0 ? (aulasRestantes / metaAulasSemana) : 0;
+  // Projeção principal baseada na meta escolhida pelo usuário (unificada com /estatisticas)
+  const ritmoEfetivoProjecao = Math.max(1, metaAulasSemana);
+  const semanasFaltantesSimulado = aulasRestantes / ritmoEfetivoProjecao;
   const mesesFaltantesSimulado = semanasFaltantesSimulado / 4.345;
   const dataEstimadaEditalSimulado = new Date();
   if (semanasFaltantesSimulado > 0) {
     dataEstimadaEditalSimulado.setDate(dataEstimadaEditalSimulado.getDate() + Math.round(semanasFaltantesSimulado * 7));
   }
 
-  // Seleção ativa para exibição geral (usa velocidade real se houver progresso, senão simulação)
-  const usandoRitmoReal = concluidoNaSemanaReal > 0;
-  const semanasFaltantesProjecao = usandoRitmoReal ? semanasFaltantesReal : semanasFaltantesSimulado;
-  const mesesFaltantesProjecao = usandoRitmoReal ? mesesFaltantesReal : mesesFaltantesSimulado;
-  const dataEstimadaEdital = usandoRitmoReal ? dataEstimadaEditalReal : dataEstimadaEditalSimulado;
+  // Seleção ativa unificada com /estatisticas (meta escolhida pelo usuário; ritmo real exibido como referência)
+  const semanasFaltantesProjecao = semanasFaltantesSimulado;
+  const mesesFaltantesProjecao = mesesFaltantesSimulado;
+  const dataEstimadaEdital = dataEstimadaEditalSimulado;
 
   // --- 5. ESTATÍSTICA DE CICLOS DO EDITAL COMPLETO ---
   // Um ciclo ideal do edital consiste em 17 disciplinas cicladas.
   // Podemos expressar que o edital foi "ciclado" à medida que as matérias tiveram logs associados.
-  const totalGeralCiclosSessoes = historico.length;
-  // Quantas vezes o edital completo foi ciclado (mínimo de ciclos entre todas as disciplinas)
-  const vezesEditalCiclado = materiasPerformance.length > 0
-    ? Math.min(...materiasPerformance.map(m => m.ciclosContagem))
-    : 0;
+  const totalGeralCiclosSessoes = (historico || []).filter(isLogTcuLocal).length;
+  // Quantas vezes o edital completo foi ciclado (obtido do motor consolidado de ciclos sucessivos)
+  // vezesEditalCiclado já vem calculado em metricasConsolidadas.edital
 
-  // Encontrar matérias mais vs menos cicladas e controle das não estudadas
-  const performanceOrdenadaPorCiclos = [...materiasPerformance].sort((a, b) => b.ciclosContagem - a.ciclosContagem);
+  // Encontrar matérias mais vs menos cicladas e controle das não estudadas (ACH-F5-09)
+  const performanceOrdenadaPorCiclos = [...materiasPerformance].sort((a, b) => {
+    if (b.ciclosContagem !== a.ciclosContagem) return b.ciclosContagem - a.ciclosContagem;
+    if (b.percentualConcluido !== a.percentualConcluido) return b.percentualConcluido - a.percentualConcluido;
+    return b.horas - a.horas;
+  });
   const maisCiclada = performanceOrdenadaPorCiclos[0];
   const menosCiclada = performanceOrdenadaPorCiclos[performanceOrdenadaPorCiclos.length - 1];
 
-  const materiasNaoSincronizadas = materiasPerformance.filter(m => m.ciclosContagem === 0);
+  const materiasNaoSincronizadas = materiasPerformance.filter(
+    m => m.ciclosContagem === 0 && m.horas === 0 && m.questoes === 0 && m.aulasConcluidas === 0
+  );
   const numMateriasNaoSincronizadas = materiasNaoSincronizadas.length;
 
   // --- CÁLCULOS DO HISTÓRICO COMPLETO ---
-  // Agrupar logs por semana (segunda a domingo)
+  // Agrupar logs + simulados + redações por semana (segunda a domingo) estritamente no fuso de Brasília (ACH-F5-05 & ACH-F7-06)
   const logsPorSemana: { 
     [semanaStr: string]: { 
       logs: LogSessao[]; 
@@ -272,12 +360,14 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
     } 
   } = {};
 
-  historico.forEach(log => {
-    // Tentar converter data
-    const dateObj = new Date(log.data);
-    if (isNaN(dateObj.getTime())) return;
+  const obterOuCriarSemana = (dataRaw: string | undefined) => {
+    if (!dataRaw) return null;
+    const dataCivil = formatarDataBrasilia(dataRaw);
+    if (!dataCivil || !/^\d{4}-\d{2}-\d{2}$/.test(dataCivil)) return null;
+    const [ano, mes, dia] = dataCivil.split('-').map(Number);
+    const dateObj = new Date(ano, mes - 1, dia, 12, 0, 0);
+    if (isNaN(dateObj.getTime())) return null;
 
-    // Calcular o início da semana (segunda-feira)
     const diaSemana = dateObj.getDay();
     const diffParaSegunda = dateObj.getDate() - diaSemana + (diaSemana === 0 ? -6 : 1);
     const segunda = new Date(dateObj);
@@ -302,26 +392,58 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
         materiasEstudadas: {}
       };
     }
+    return logsPorSemana[semanaKey];
+  };
 
-    const item = logsPorSemana[semanaKey];
+  (historico || []).filter(isLogTcuLocal).forEach(log => {
+    const dataCivil = formatarDataBrasilia(log.data);
+    const item = obterOuCriarSemana(dataCivil);
+    if (!item) return;
+
     item.logs.push(log);
-    item.horasTotal += log.duracaoMinutos / 60;
-    item.questoesResolvidas += log.questoesResolvidas || 0;
-    item.questoesAcertadas += log.questoesAcertadas || 0;
+    item.horasTotal += (log.duracaoMinutos || 0) / 60;
+    const ac = Math.max(0, log.questoesAcertadas || 0);
+    const er = Math.max(0, log.questoesErradas || 0);
+    const res = (ac + er > 0) ? (ac + er) : Math.max(0, log.questoesResolvidas || 0);
+    item.questoesResolvidas += res;
+    item.questoesAcertadas += Math.min(res, ac);
 
-    // Achar matéria
-    const mat = materias.find(m => m.id === log.materiaId);
+    // Achar matéria (casamento canônico por ID, sigla ou nome normalizado — AUD-04)
+    const mat = materias.find(m => casarMateriaLog(m, log.materiaId));
     if (mat) {
-      if (!item.materiasEstudadas[log.materiaId]) {
-        item.materiasEstudadas[log.materiaId] = {
+      if (!item.materiasEstudadas[mat.id]) {
+        item.materiasEstudadas[mat.id] = {
           sessions: 0,
           sigla: mat.sigla,
           cor: mat.cor,
           nome: mat.nome
         };
       }
-      item.materiasEstudadas[log.materiaId].sessions++;
+      item.materiasEstudadas[mat.id].sessions++;
     }
+  });
+
+  // Incorporar Simulados realizados na evolução semanal (ACH-F7-06)
+  (simulados || []).forEach(sim => {
+    if (!sim || sim.realizado === false) return;
+    const ac = Math.max(0, sim.questoesAcertadas || 0);
+    const er = Math.max(0, sim.questoesErradas || 0);
+    const simMin = Math.max(0, sim.tempoGastoMinutos || (sim as any).duracaoMinutos || 0);
+    if (ac + er <= 0 && simMin <= 0) return;
+    const item = obterOuCriarSemana(sim.data);
+    if (!item) return;
+    item.horasTotal += simMin / 60;
+    item.questoesResolvidas += ac + er;
+    item.questoesAcertadas += ac;
+  });
+
+  // Incorporar Redações corrigidas na evolução semanal (ACH-F7-06)
+  (listaRedacoes || []).forEach(red => {
+    const dataRed = red?.dataCriacao || (red as any)?.data;
+    if (!red || !dataRed) return;
+    const item = obterOuCriarSemana(dataRed);
+    if (!item) return;
+    item.horasTotal += Math.max(0, red.tempoGastoMinutos || 0) / 60;
   });
 
   // Ordenar semanas decrescente
@@ -329,10 +451,25 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
     return logsPorSemana[b].inicio.getTime() - logsPorSemana[a].inicio.getTime();
   });
 
-  // Filtro de logs brutos
+  // Filtro de logs brutos com busca rápida e suporte a aliases canônicos
   const logsFiltrados = historico.filter(log => {
-    if (materiaFiltro !== 'all' && log.materiaId !== materiaFiltro) return false;
+    if (!log) return false;
+    if (materiaFiltro !== 'all') {
+      const matAlvo = materias.find(m => m.id === materiaFiltro);
+      const siglaUpper = matAlvo?.sigla?.toUpperCase();
+      const match = log.materiaId === materiaFiltro ||
+        (siglaUpper && log.materiaId?.toUpperCase() === siglaUpper) ||
+        (materiaFiltro === 'direito_processual_civil' && ['cpc', 'dir_proc_civil', 'dir_processual_civil'].includes(log.materiaId?.toLowerCase()));
+      if (!match) return false;
+    }
     if (tipoFiltro !== 'all' && log.tipo !== tipoFiltro) return false;
+    if (buscaLog.trim()) {
+      const term = buscaLog.toLowerCase();
+      const mat = materias.find(m => m.id === log.materiaId || (m.sigla && m.sigla.toUpperCase() === log.materiaId?.toUpperCase()));
+      const aulaLog = mat?.aulas?.find(a => a.id === log.aulaId);
+      const combined = `${mat?.nome || ''} ${mat?.sigla || ''} ${aulaLog?.titulo || ''} ${log.aulaId || ''} ${log.comentarios || ''} ${log.tipo || ''}`.toLowerCase();
+      if (!combined.includes(term)) return false;
+    }
     return true;
   });
 
@@ -366,54 +503,56 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
           </div>
 
           {/* GRID DE STATS RESUMIDAS */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-6">
-            <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center">
-              <span className="text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Sessões Realizadas</span>
-              <span className="text-sm font-bold text-white font-mono mt-1 block">{totalGeralCiclosSessoes} blocos</span>
-              <span className="text-[9px] text-[#C5A059] mt-0.5 block">acumulado histórico</span>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-4 mt-6">
+            <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 sm:p-4 rounded text-center">
+              <span className="text-[9px] sm:text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Sessões Realizadas</span>
+              <span className="text-xs sm:text-sm font-bold text-white font-mono mt-1 block">{totalGeralCiclosSessoes} blocos</span>
+              <span className="text-[8px] sm:text-[9px] text-[#C5A059] mt-0.5 block truncate">acumulado histórico</span>
             </div>
             
-            <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center">
-              <span className="text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Edital Completo Ciclado</span>
-              <span className="text-sm font-bold text-[#C5A059] font-mono mt-1 block">{vezesEditalCiclado}x</span>
-              <span className="text-[9px] text-[#94A3B8] mt-0.5 block">média das 17 disciplinas</span>
+            <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 sm:p-4 rounded text-center">
+              <span className="text-[9px] sm:text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Edital Ciclado</span>
+              <span className="text-xs sm:text-sm font-bold text-[#C5A059] font-mono mt-1 block">{vezesEditalCiclado}x</span>
+              <span className="text-[8px] sm:text-[9px] text-[#94A3B8] mt-0.5 block truncate">
+                {concluidasAulas >= totalAulas && totalAulas > 0 ? '100% concluído' : `${percentualEdital}% do edital`}
+              </span>
             </div>
 
-            <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center">
-              <span className="text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Aproveitamento Médio</span>
-              <span className="text-sm font-bold text-emerald-400 font-mono mt-1 block">
+            <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 sm:p-4 rounded text-center">
+              <span className="text-[9px] sm:text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Aproveitamento</span>
+              <span className="text-xs sm:text-sm font-bold text-emerald-400 font-mono mt-1 block">
                 {percentualGeralAcertos > 0 ? `${percentualGeralAcertos}%` : 'N/A'}
               </span>
-              <span className="text-[9px] text-slate-400 mt-0.5 block">{totalQuestoes} Q resolvidas</span>
+              <span className="text-[8px] sm:text-[9px] text-slate-400 mt-0.5 block truncate">{totalQuestoes} Q resolvidas</span>
             </div>
 
-            <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center border-l-2 border-l-[#C5A059]">
+            <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 sm:p-4 rounded text-center border-l-2 border-l-[#C5A059]">
               <span className="text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Carga Horária Acumulada</span>
-              <span className="text-sm font-bold text-white font-mono mt-1 block">{totalHoras.toFixed(1)}h</span>
-              <span className="text-[9px] text-emerald-500 mt-0.5 block">sessões de no máximo 90m</span>
+              <span className="text-sm font-bold text-white font-mono mt-1 block">{totalHoras.toFixed(2)}h</span>
+              <span className="text-[9px] text-emerald-500 mt-0.5 block">sincronizado com o cronograma</span>
             </div>
           </div>
         </div>
 
         {/* INTEGRATED TABS SELECTOR */}
-        <div className="border-b border-[#1E293B] flex gap-2 overflow-x-auto pb-px" id="historico-tabs">
+        <div className="border-b border-[#1E293B] flex gap-2 overflow-x-auto no-scrollbar whitespace-nowrap touch-pan-x pb-px" id="historico-tabs">
           <button
             onClick={() => setAbaHistorico('semanas')}
-            className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer shrink-0 ${abaHistorico === 'semanas' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+            className={`min-h-[44px] px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer shrink-0 touch-manipulation active:scale-95 flex items-center justify-center ${abaHistorico === 'semanas' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
           >
             📅 Evolução por Semanas
           </button>
           
           <button
             onClick={() => setAbaHistorico('materias')}
-            className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer shrink-0 ${abaHistorico === 'materias' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+            className={`min-h-[44px] px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer shrink-0 touch-manipulation active:scale-95 flex items-center justify-center ${abaHistorico === 'materias' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
           >
             🧪 Ciclos por Disciplina
           </button>
 
           <button
             onClick={() => setAbaHistorico('logs')}
-            className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer shrink-0 ${abaHistorico === 'logs' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+            className={`min-h-[44px] px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer shrink-0 touch-manipulation active:scale-95 flex items-center justify-center ${abaHistorico === 'logs' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
           >
             📝 Histórico de Logs Individuais
           </button>
@@ -499,7 +638,7 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                 const mPerc = m.questoes > 0 ? Math.round((m.acertos / m.questoes) * 100) : 0;
                 // Filtrar logs e ordená-los por data decrescente
                 const logsMateria = historico
-                  .filter(l => l.materiaId === m.id)
+                  .filter(l => isLogTcuLocal(l) && casarMateriaLog(m, l.materiaId))
                   .sort((a, b) => new Date(b.data).getTime() - new Date(a.data).getTime());
 
                 return (
@@ -529,7 +668,7 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                     <div className="grid grid-cols-3 gap-2 text-center bg-[#0C0E12] border border-[#1E293B]/60 p-2 rounded font-mono text-[10px] mb-4">
                       <div>
                         <span className="text-[#64748B] block text-[9px] uppercase tracking-wider">Líquidas</span>
-                        <span className="text-white font-bold">{m.horas.toFixed(1)}h</span>
+                        <span className="text-white font-bold">{m.horas.toFixed(2)}h</span>
                       </div>
                       <div>
                         <span className="text-[#64748B] block text-[9px] uppercase tracking-wider">Questões</span>
@@ -546,16 +685,16 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                     {/* Ciclos por Aula */}
                     <div className="mb-4">
                       <h5 className="text-[9px] font-mono font-bold text-[#64748B] mb-2 uppercase tracking-wide">Aproveitamento e Foco por Aula:</h5>
-                      <div className="flex flex-wrap gap-1.5 max-h-[80px] overflow-y-auto pr-1 no-scrollbar">
+                      <div className="flex flex-wrap gap-1.5 max-h-none sm:max-h-[80px] sm:overflow-y-auto pr-1 no-scrollbar">
                         {m.aulasQuantidade > 0 ? (
                           // Find default material corresponding to this performance subject to map over its actual structure
                           (() => {
                             const fullMateria = materias.find(x => x.id === m.id);
                             return (fullMateria?.aulas || []).map(aula => {
-                              const contagemAula = logsMateria.filter(l => l.aulaId === aula.id).length;
-                              const qResolv = aula.questoesResolvidas || 0;
-                              const qAcert = aula.questoesAcertadas || 0;
-                              const qPct = qResolv > 0 ? Math.round((qAcert / qResolv) * 100) : 0;
+                              const recAula = obterMetricasReconciliadasAula(aula, logsMateria);
+                              const contagemAula = recAula.sessoesCount;
+                              const qResolv = recAula.questoesResolvidas;
+                              const qPct = recAula.taxaAcerto;
                               
                               let performanceColor = 'text-[#64748B] border-[#1E293B] bg-[#0C0E12]';
                               if (qResolv > 0) {
@@ -601,7 +740,7 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                                   {log.tipo}
                                 </span>
                                 <span className="text-slate-300">
-                                  {new Date(log.data).toLocaleDateString('pt-BR')} • {log.duracaoMinutos} min
+                                  {formatarDataBrasilia(log.data).split('-').reverse().join('/')} • {log.duracaoMinutos} min
                                 </span>
                               </div>
                               {log.questoesResolvidas > 0 && (
@@ -629,23 +768,53 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
         {/* TAB 3: HISTÓRICO DE LOGS INDIVIDUAIS */}
         {abaHistorico === 'logs' && (
           <div className="space-y-4" id="aba-historico-logs">
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 border-b border-[#1E293B] pb-3">
+            <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 border-b border-[#1E293B] pb-3">
               <h3 className="text-sm font-display font-medium text-white uppercase tracking-wider flex items-center gap-1.5">
                 <Sliders size={14} className="text-[#C5A059]" /> Registros de logs individuais filtrados
               </h3>
               
-              {/* Filtros em linha */}
-              <div className="flex flex-wrap gap-2 w-full sm:w-auto">
+              {/* Filtros em linha e busca rápida */}
+              <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                {/* Campo de Busca Rápida */}
+                <div className="relative flex-1 sm:flex-none sm:w-56">
+                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={buscaLog}
+                    onChange={(e) => setBuscaLog(e.target.value)}
+                    placeholder="Buscar matéria, aula, nota..."
+                    className="w-full pl-8 pr-2.5 py-1.5 bg-[#0C0E12] border border-[#1E293B] rounded text-xs text-white placeholder-slate-500 outline-none focus:border-[#C5A059] font-sans"
+                  />
+                  {buscaLog && (
+                    <button
+                      type="button"
+                      onClick={() => setBuscaLog('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+
                 {/* Filtro de matéria */}
                 <select
                   value={materiaFiltro}
                   onChange={(e) => setMateriaFiltro(e.target.value)}
-                  className="bg-[#0C0E12] border border-[#1E293B] rounded text-xs text-white px-2.5 py-1.5 outline-none focus:border-[#C5A059] font-mono cursor-pointer"
+                  className="bg-[#0C0E12] border border-[#1E293B] rounded text-xs text-white px-2.5 py-1.5 outline-none focus:border-[#C5A059] font-mono cursor-pointer max-w-[200px] truncate"
                 >
-                  <option value="all">Todas as Matérias</option>
-                  {materias.map(m => (
-                    <option key={m.id} value={m.id}>{m.sigla} - {m.nome}</option>
-                  ))}
+                  <option value="all">Todas as Matérias ({historico.length})</option>
+                  {materias.map(m => {
+                    const countMat = historico.filter(l => {
+                      if (!l) return false;
+                      return l.materiaId === m.id || (m.sigla && l.materiaId?.toUpperCase() === m.sigla.toUpperCase()) ||
+                        (m.id === 'direito_processual_civil' && ['cpc', 'dir_proc_civil', 'dir_processual_civil'].includes(l.materiaId?.toLowerCase()));
+                    }).length;
+                    return (
+                      <option key={m.id} value={m.id}>
+                        {m.sigla} - {m.nome} ({countMat})
+                      </option>
+                    );
+                  })}
                 </select>
 
                 {/* Filtro de tipo */}
@@ -661,6 +830,31 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                   <option value="Revisão">Revisão</option>
                   <option value="Flashcards">Flashcards</option>
                 </select>
+
+                {/* Botão de Purgar/Zerar Disciplina Selecionada */}
+                {materiaFiltro !== 'all' && onLimparHistoricoMateria && (
+                  <button
+                    type="button"
+                    disabled={isLimpandoMateria}
+                    onClick={async () => {
+                      const matObj = materias.find(m => m.id === materiaFiltro);
+                      const matNome = matObj ? `${matObj.sigla} - ${matObj.nome}` : materiaFiltro;
+                      if (window.confirm(`⚠️ ATENÇÃO: Deseja apagar TODOS os registros de estudo e zerar contadores de aulas da disciplina "${matNome}"?\n\nIsso removerá os registros do histórico, persistirá tombstones e garantirá que nenhum contador órfão ressuscite no Desktop ou Mobile.`)) {
+                        try {
+                          setIsLimpandoMateria(true);
+                          await onLimparHistoricoMateria(materiaFiltro);
+                        } finally {
+                          setIsLimpandoMateria(false);
+                        }
+                      }
+                    }}
+                    className="px-2.5 py-1.5 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/60 text-rose-300 hover:text-rose-100 rounded text-xs font-mono font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
+                    title="Apagar todos os registros e zerar contadores desta matéria"
+                  >
+                    <Trash2 size={13} className="text-rose-400" />
+                    <span>{isLimpandoMateria ? 'Limpando...' : 'Zerar Matéria'}</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -670,8 +864,194 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
               </div>
             ) : (
               <div className="bg-[#0F172A] border border-[#1E293B] rounded overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="min-w-full text-xs text-[#E2E8F0]">
+                {/* 1. VISUALIZAÇÃO EM CARDS MOBILE NATIVOS (< 768px - Sem scroll horizontal) */}
+                <div className="md:hidden divide-y divide-[#1E293B]">
+                  {logsFiltrados.slice(0, limiteLogsVisiveis).map(log => {
+                    const mat = materias.find(m => m.id === log.materiaId || (m.sigla && m.sigla.toUpperCase() === log.materiaId?.toUpperCase()));
+                    const aulaLog = mat?.aulas?.find(a => a.id === log.aulaId);
+                    const isEditando = logEmEdicaoId === log.id;
+
+                    if (isEditando) {
+                      return (
+                        <div key={log.id} className="p-3.5 bg-[#1E293B]/70 border-l-4 border-[#C5A059] space-y-3 font-sans">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-bold text-white font-mono">
+                              {mat?.sigla} • Editando Registro
+                            </span>
+                            <span className="text-[10px] text-slate-400 font-mono">
+                              {formatarDataBrasilia(log.data).split('-').reverse().join('/')}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div>
+                              <label className="text-[10px] text-slate-400 block mb-1">Duração (min):</label>
+                              <input
+                                type="number"
+                                min="1"
+                                value={editDuracaoMin}
+                                onChange={(e) => setEditDuracaoMin(parseInt(e.target.value) || 0)}
+                                className="w-full bg-[#0C0E12] border border-[#2D3748] rounded p-1.5 text-center text-xs text-white outline-none focus:border-[#C5A059]"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-[10px] text-slate-400 block mb-1">Questões (Ac/Er):</label>
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  placeholder="Ac"
+                                  value={editQAcertos}
+                                  onChange={(e) => {
+                                    const ac = parseInt(e.target.value) || 0;
+                                    setEditQAcertos(ac);
+                                    setEditQResolv(ac + editQErros);
+                                  }}
+                                  className="w-1/2 bg-[#0C0E12] border border-[#2D3748] rounded p-1.5 text-center text-xs text-emerald-400 font-bold outline-none focus:border-[#C5A059]"
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  placeholder="Er"
+                                  value={editQErros}
+                                  onChange={(e) => {
+                                    const er = parseInt(e.target.value) || 0;
+                                    setEditQErros(er);
+                                    setEditQResolv(editQAcertos + er);
+                                  }}
+                                  className="w-1/2 bg-[#0C0E12] border border-[#2D3748] rounded p-1.5 text-center text-xs text-rose-400 font-bold outline-none focus:border-[#C5A059]"
+                                />
+                              </div>
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="text-[10px] text-slate-400 block mb-1">Comentários:</label>
+                            <input
+                              type="text"
+                              value={editComentarios}
+                              onChange={(e) => setEditComentarios(e.target.value)}
+                              placeholder="Observações da sessão..."
+                              className="w-full bg-[#0C0E12] border border-[#2D3748] rounded p-1.5 text-xs text-white outline-none focus:border-[#C5A059]"
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-end gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setLogEmEdicaoId(null)}
+                              className="px-3 py-1.5 bg-[#1E293B] hover:bg-[#2D3748] text-slate-300 rounded text-xs font-medium"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onEditarLog?.(log.id, {
+                                  duracaoMinutos: Math.max(1, editDuracaoMin),
+                                  questoesResolvidas: editQResolv,
+                                  questoesAcertadas: editQAcertos,
+                                  questoesErradas: editQErros,
+                                  comentarios: editComentarios
+                                });
+                                setLogEmEdicaoId(null);
+                              }}
+                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-xs font-bold flex items-center gap-1.5 shadow"
+                            >
+                              <Check size={14} /> Salvar
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div key={log.id} className="p-3.5 space-y-2 hover:bg-[#1E293B]/20 transition-colors">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-black text-white shrink-0" style={{ backgroundColor: mat?.cor || '#1D4ED8' }}>
+                              {mat?.sigla || 'TCU'}
+                            </span>
+                            <span className="text-white text-xs font-semibold truncate">
+                              {mat?.nome}
+                            </span>
+                          </div>
+                          
+                          {/* Ações Mobile de Toque Fácil */}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLogEmEdicaoId(log.id);
+                                setEditDuracaoMin(log.duracaoMinutos || 0);
+                                setEditQAcertos(log.questoesAcertadas || 0);
+                                setEditQErros(log.questoesErradas || 0);
+                                setEditQResolv(log.questoesResolvidas || 0);
+                                setEditComentarios(log.comentarios || '');
+                              }}
+                              className="p-2 bg-[#1E293B] hover:bg-[#2D3748] text-slate-300 hover:text-[#C5A059] rounded border border-[#2D3748] transition-colors touch-manipulation min-w-[34px] min-h-[34px] flex items-center justify-center"
+                              title="Editar registro"
+                            >
+                              <Edit2 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (confirm(`Deseja realmente excluir este registro (${mat?.sigla || 'TCU'} - ${log.duracaoMinutos} min)? As métricas serão recalculadas.`)) {
+                                  onExcluirLog?.(log.id);
+                                }
+                              }}
+                              className="p-2 bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 rounded border border-rose-900/50 transition-colors touch-manipulation min-w-[34px] min-h-[34px] flex items-center justify-center"
+                              title="Excluir registro"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {aulaLog && (
+                          <div className="text-[11px] text-[#C5A059] font-mono truncate">
+                            Aula {aulaLog.numero.toString().padStart(2, '0')} — {aulaLog.titulo}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between text-xs font-mono pt-1">
+                          <div className="flex items-center gap-2">
+                            <span className="px-1.5 py-0.5 bg-[#1E293B] text-[#A3E635] text-[10px] font-bold rounded">
+                              {log.tipo}
+                            </span>
+                            <span className="text-white font-bold">
+                              {log.duracaoMinutos} min
+                            </span>
+                          </div>
+
+                          <div>
+                            {log.questoesResolvidas > 0 ? (
+                              <span className="text-emerald-400 font-bold">
+                                {log.questoesAcertadas}/{log.questoesResolvidas} Q ({Math.round((log.questoesAcertadas / log.questoesResolvidas) * 100)}%)
+                              </span>
+                            ) : (
+                              <span className="text-[#64748B] text-[10px] italic">Sem questões</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[10px] text-slate-400 pt-0.5">
+                          <span className="truncate max-w-[200px]">
+                            {log.comentarios || <span className="italic text-slate-500">Sem observações</span>}
+                          </span>
+                          <span className="shrink-0 font-mono text-slate-500">
+                            {formatarDataBrasilia(log.data).split('-').reverse().join('/')} {log.data.includes('T') ? new Date(log.data).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'}) : ''}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* 2. VISUALIZAÇÃO EM TABELA DESKTOP (>= 768px) */}
+                <div className="hidden md:block overflow-x-auto no-scrollbar">
+                  <table className="min-w-[620px] w-full text-xs text-[#E2E8F0]">
                     <thead>
                       <tr className="border-b border-[#1E293B] bg-[#0C0E12] text-[#64748B] text-[10px] text-left uppercase tracking-widest font-mono">
                         <th className="py-3 px-4">Data</th>
@@ -680,23 +1060,140 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                         <th className="py-3 px-4 text-center">Duração</th>
                         <th className="py-3 px-4 text-center">Questões</th>
                         <th className="py-3 px-4">Comentários anotados</th>
+                        <th className="py-3 px-4 text-right">Ações</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#1E293B]/60 font-mono font-medium">
-                      {logsFiltrados.map(log => {
-                        const mat = materias.find(m => m.id === log.materiaId);
+                      {logsFiltrados.slice(0, limiteLogsVisiveis).map(log => {
+                        const mat = materias.find(m => m.id === log.materiaId || (m.sigla && m.sigla.toUpperCase() === log.materiaId?.toUpperCase()));
+                        const aulaLog = mat?.aulas?.find(a => a.id === log.aulaId);
+                        const isEditando = logEmEdicaoId === log.id;
                         
+                        if (isEditando) {
+                          return (
+                            <tr key={log.id} className="bg-[#1E293B]/60 border-l-2 border-[#C5A059]">
+                              <td className="py-3 px-4 whitespace-nowrap text-slate-300">
+                                {new Date(log.data).toLocaleDateString('pt-BR')} {new Date(log.data).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})}
+                              </td>
+                              <td className="py-3 px-4 whitespace-nowrap">
+                                <div className="flex flex-col gap-0.5">
+                                  <div>
+                                    <span className="px-1.5 py-0.2 rounded text-[9px] font-black text-white mr-1.5" style={{ backgroundColor: mat?.cor }}>
+                                      {mat?.sigla || 'TCU'}
+                                    </span>
+                                    <span className="text-white text-xs font-sans font-semibold">{mat?.nome}</span>
+                                  </div>
+                                  {aulaLog && (
+                                    <span className="text-[10px] text-[#C5A059] font-mono truncate max-w-[240px]">
+                                      Aula {aulaLog.numero.toString().padStart(2, '0')} — {aulaLog.titulo}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-3 px-4 whitespace-nowrap text-[#A3E635] text-[10px]">
+                                {log.tipo}
+                              </td>
+                              <td className="py-3 px-2 text-center whitespace-nowrap">
+                                <input 
+                                  type="number"
+                                  min="1"
+                                  value={editDuracaoMin}
+                                  onChange={(e) => setEditDuracaoMin(parseInt(e.target.value) || 0)}
+                                  className="w-16 bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-center text-xs text-white outline-none focus:border-[#C5A059]"
+                                /> min
+                              </td>
+                              <td className="py-3 px-2 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5 justify-center">
+                                  <input 
+                                    type="number"
+                                    min="0"
+                                    placeholder="Ac"
+                                    title="Acertos"
+                                    value={editQAcertos}
+                                    onChange={(e) => {
+                                      const ac = parseInt(e.target.value) || 0;
+                                      setEditQAcertos(ac);
+                                      setEditQResolv(ac + editQErros);
+                                    }}
+                                    className="w-12 bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-center text-xs text-emerald-400 font-bold outline-none focus:border-[#C5A059]"
+                                  />
+                                  <span className="text-slate-500">/</span>
+                                  <input 
+                                    type="number"
+                                    min="0"
+                                    placeholder="Er"
+                                    title="Erros"
+                                    value={editQErros}
+                                    onChange={(e) => {
+                                      const er = parseInt(e.target.value) || 0;
+                                      setEditQErros(er);
+                                      setEditQResolv(editQAcertos + er);
+                                    }}
+                                    className="w-12 bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-center text-xs text-rose-400 font-bold outline-none focus:border-[#C5A059]"
+                                  />
+                                  <span className="text-[10px] text-slate-400 font-mono">({editQResolv} tot)</span>
+                                </div>
+                              </td>
+                              <td className="py-3 px-4">
+                                <input 
+                                  type="text"
+                                  value={editComentarios}
+                                  onChange={(e) => setEditComentarios(e.target.value)}
+                                  placeholder="Observações do ciclo..."
+                                  className="w-full bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-xs text-slate-200 outline-none focus:border-[#C5A059]"
+                                />
+                              </td>
+                              <td className="py-3 px-4 text-right whitespace-nowrap">
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onEditarLog?.(log.id, {
+                                        duracaoMinutos: Math.max(1, editDuracaoMin),
+                                        questoesResolvidas: editQResolv,
+                                        questoesAcertadas: editQAcertos,
+                                        questoesErradas: editQErros,
+                                        comentarios: editComentarios
+                                      });
+                                      setLogEmEdicaoId(null);
+                                    }}
+                                    className="p-1.5 bg-emerald-500/20 hover:bg-emerald-500/40 border border-emerald-500/40 text-emerald-400 rounded transition-colors"
+                                    title="Salvar Alterações"
+                                  >
+                                    <Check size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setLogEmEdicaoId(null)}
+                                    className="p-1.5 bg-[#1E293B] hover:bg-[#2D3748] text-slate-400 rounded transition-colors"
+                                    title="Cancelar"
+                                  >
+                                    <X size={13} />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
                         return (
                           <tr key={log.id} className="hover:bg-[#1E293B]/20 transition-colors">
                             <td className="py-3 px-4 whitespace-nowrap text-slate-300">
-                              {new Date(log.data).toLocaleDateString('pt-BR')} {new Date(log.data).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})}
+                              {formatarDataBrasilia(log.data).split('-').reverse().join('/')} {log.data.includes('T') ? new Date(log.data).toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'}) : ''}
                             </td>
                             <td className="py-3 px-4 whitespace-nowrap">
-                              <div className="flex items-center gap-1.5">
-                                <span className="px-1.5 py-0.2 rounded text-[9px] font-black text-white" style={{ backgroundColor: mat?.cor }}>
-                                  {mat?.sigla || 'TCU'}
-                                </span>
-                                <span className="text-white text-xs font-sans font-semibold">{mat?.nome}</span>
+                              <div className="flex flex-col gap-0.5">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-black text-white" style={{ backgroundColor: mat?.cor }}>
+                                    {mat?.sigla || 'TCU'}
+                                  </span>
+                                  <span className="text-white text-xs font-sans font-semibold">{mat?.nome}</span>
+                                </div>
+                                {aulaLog && (
+                                  <span className="text-[10px] text-[#C5A059] font-mono truncate max-w-[240px]" title={`Aula ${aulaLog.numero.toString().padStart(2, '0')} — ${aulaLog.titulo}`}>
+                                    Aula {aulaLog.numero.toString().padStart(2, '0')} — {aulaLog.titulo}
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="py-3 px-4 whitespace-nowrap">
@@ -719,12 +1216,66 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                             <td className="py-3 px-4 text-xs font-sans text-[#94A3B8] max-w-sm truncate" title={log.comentarios}>
                               {log.comentarios || <span className="text-[#64748B] italic">Nenhuma anotação</span>}
                             </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setLogEmEdicaoId(log.id);
+                                    setEditDuracaoMin(log.duracaoMinutos || 0);
+                                    setEditQAcertos(log.questoesAcertadas || 0);
+                                    setEditQErros(log.questoesErradas || 0);
+                                    setEditQResolv(log.questoesResolvidas || 0);
+                                    setEditComentarios(log.comentarios || '');
+                                  }}
+                                  className="p-1.5 bg-[#1E293B] hover:bg-[#2D3748] text-slate-300 hover:text-[#C5A059] rounded border border-[#2D3748] transition-colors"
+                                  title="Editar minutos ou questões deste registro"
+                                >
+                                  <Edit2 size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (confirm(`Deseja realmente excluir este registro de estudos (${mat?.sigla || 'TCU'} - ${log.duracaoMinutos} min)? As métricas serão recalculadas.`)) {
+                                      onExcluirLog?.(log.id);
+                                    }
+                                  }}
+                                  className="p-1.5 bg-rose-950/30 hover:bg-rose-900/60 text-rose-400 rounded border border-rose-900/50 transition-colors"
+                                  title="Excluir este registro"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </td>
                           </tr>
                         );
                       })}
                     </tbody>
                   </table>
                 </div>
+                {logsFiltrados.length > limiteLogsVisiveis && (
+                  <div className="p-3 bg-[#0C0E12] border-t border-[#1E293B] flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                    <span className="text-[#94A3B8]">
+                      Exibindo <strong className="text-white">{limiteLogsVisiveis}</strong> de <strong className="text-[#C5A059]">{logsFiltrados.length}</strong> registros
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setLimiteLogsVisiveis(prev => prev + 100)}
+                        className="px-3 py-1.5 bg-[#1E293B] hover:bg-[#2D3748] text-[#C5A059] rounded border border-[#C5A059]/30 font-bold cursor-pointer transition-colors"
+                      >
+                        + Mostrar mais 100
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLimiteLogsVisiveis(logsFiltrados.length)}
+                        className="px-3 py-1.5 bg-[#C5A059]/15 hover:bg-[#C5A059]/30 text-white rounded border border-[#C5A059]/40 font-bold cursor-pointer transition-colors"
+                      >
+                        Ver todos ({logsFiltrados.length})
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -737,12 +1288,22 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
     <div className="space-y-6 animate-editorial-node" id="dashboard-stats-root">
       
       {/* ----------------- SEÇÃO 1: BANNER IMPERIAL DE BOAS-VINDAS & TIMER DA PROVA ----------------- */}
-      <div className="bg-[#0F172A] border border-[#1E293B] p-6 rounded flex flex-col md:flex-row justify-between items-start md:items-center gap-6" id="welcome-countdown-banner">
+      <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-6 rounded flex flex-col md:flex-row justify-between items-start md:items-center gap-6" id="welcome-countdown-banner">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] bg-[#C5A059]/20 text-[#C5A059] border border-[#C5A059]/40 px-2.5 py-0.5 rounded font-mono font-bold tracking-widest uppercase">
               PLANO DE ESTUDOS - SUPERESTRATEGICO
             </span>
+            <button
+              type="button"
+              onClick={() => alternarGuia(true)}
+              id="card-guia-estudos"
+              className="inline-flex items-center gap-1.5 text-[10px] bg-[#C5A059]/15 hover:bg-[#C5A059]/30 text-[#C5A059] hover:text-white border border-[#C5A059]/40 hover:border-[#C5A059] px-2.5 py-0.5 rounded font-mono font-bold transition-all cursor-pointer active:scale-95 shadow-sm"
+              title="Abrir o Guia de Estudos do Método Controle 3.0"
+            >
+              <BookMarked size={11} className="text-[#C5A059]" />
+              <span>Guia de Estudos (Método 3.0)</span>
+            </button>
           </div>
           <h2 className="text-xl font-display font-medium text-white tracking-tight mt-1">Bem-vindo ao seu Cockpit de Alta Performance</h2>
           <p className="text-xs text-[#64748B] leading-relaxed">
@@ -751,7 +1312,7 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
         </div>
 
         {/* TIMER REGRESSIVO ATÉ A PROVA */}
-        <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded flex flex-col items-center justify-center min-w-[260px] relative hover:border-[#C5A059]/30 transition-all">
+        <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded flex flex-col items-center justify-center w-full md:w-auto min-w-[260px] relative hover:border-[#C5A059]/30 transition-all">
           <div className="flex items-center justify-between w-full mb-1">
             <span className="text-[9px] font-mono font-bold text-[#64748B] uppercase tracking-wider flex items-center gap-1">
               <Hourglass size={10} className="text-[#C5A059]" /> Regressiva até a Prova
@@ -802,7 +1363,7 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
           </div>
           <div>
             <p className="text-[10px] font-bold uppercase tracking-wider text-[#64748B]">Tempo de Estudo</p>
-            <h3 className="text-3xl font-display font-bold text-[#C5A059] mt-1">{totalHoras.toFixed(1)}<span className="text-xs font-sans text-[#94A3B8] ml-0.5">h</span></h3>
+            <h3 className="text-3xl font-display font-bold text-[#C5A059] mt-1">{totalHoras.toFixed(2)}<span className="text-xs font-sans text-[#94A3B8] ml-0.5">h</span></h3>
             <span className="text-[10px] text-[#475569] font-mono uppercase tracking-wider">Acumulado das Planilhas</span>
           </div>
         </div>
@@ -955,11 +1516,20 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
                 <span className="text-xs text-[#64748B]">Sessões de Estudo Coordenadas:</span>
                 <span className="text-xs font-mono font-bold text-white">{totalGeralCiclosSessoes} blocos</span>
               </div>
-              <div className="flex justify-between items-center border-t border-[#1E293B]/60 pt-1.5" title="Soma total de logs dividido pelas 17 matérias do TCU">
+              <div className="flex justify-between items-center border-t border-[#1E293B]/60 pt-1.5" title="Contador de ciclos completos fechados do edital">
                 <span className="text-xs text-[#64748B]">Vezes que Ciclei o Edital:</span>
                 <span className="text-xs font-mono font-bold text-[#C5A059]">{vezesEditalCiclado}x do edital</span>
               </div>
             </div>
+
+            {concluidasAulas >= totalAulas && totalAulas > 0 && (
+              <button
+                onClick={handleIncrementarCicloEdital}
+                className="mt-3 w-full bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/50 text-emerald-400 hover:text-emerald-300 font-bold py-2.5 px-3 rounded text-xs transition-all flex items-center justify-center gap-2 shadow-lg cursor-pointer"
+              >
+                🎉 Edital Fechado! Iniciar Próximo Ciclo (+1 Ciclo)
+              </button>
+            )}
           </div>
 
           {maisCiclada && (
@@ -1014,10 +1584,10 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px] font-mono">
                   <span className="text-white font-bold flex items-center gap-1"><Zap size={10} className="text-amber-500" /> Hoje</span>
-                  <span className="text-[#C5A059]">{horasHoje.toFixed(1)}h</span>
+                  <span className="text-[#C5A059]">{horasHoje.toFixed(2)}h</span>
                 </div>
                 <div className="w-full bg-[#1E293B] h-1.5 rounded overflow-hidden">
-                  <div className="bg-amber-500 h-full rounded transition-all duration-300" style={{ width: `${Math.min(100, (horasHoje / 4) * 100)}%` }} />
+                  <div className="bg-amber-500 h-full rounded transition-all duration-300" style={{ width: `${Math.min(100, (horasHoje / metaDiariaHorasBarra) * 100)}%` }} />
                 </div>
               </div>
 
@@ -1025,10 +1595,10 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px] font-mono">
                   <span className="text-[#94A3B8]">Últimos 7 dias</span>
-                  <span className="text-white">{horasSemana.toFixed(1)}h</span>
+                  <span className="text-white">{horasSemana.toFixed(2)}h</span>
                 </div>
                 <div className="w-full bg-[#1E293B] h-1.5 rounded overflow-hidden">
-                  <div className="bg-[#C5A059] h-full rounded transition-all duration-300" style={{ width: `${Math.min(100, (horasSemana / 24) * 100)}%` }} />
+                  <div className="bg-[#C5A059] h-full rounded transition-all duration-300" style={{ width: `${Math.min(100, (horasSemana / metaSemanalHorasBarra) * 100)}%` }} />
                 </div>
               </div>
 
@@ -1036,10 +1606,10 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px] font-mono">
                   <span className="text-[#64748B]">Últimos 30 dias</span>
-                  <span className="text-white">{horasMes.toFixed(1)}h</span>
+                  <span className="text-white">{horasMes.toFixed(2)}h</span>
                 </div>
                 <div className="w-full bg-[#1E293B] h-1.5 rounded overflow-hidden">
-                  <div className="bg-sky-500 h-full rounded transition-all duration-300" style={{ width: `${Math.min(100, (horasMes / 100) * 100)}%` }} />
+                  <div className="bg-sky-500 h-full rounded transition-all duration-300" style={{ width: `${Math.min(100, (horasMes / metaMensalHorasBarra) * 100)}%` }} />
                 </div>
               </div>
             </div>
@@ -1103,13 +1673,15 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
         </div>
 
         {/* Estatísticas de Exercícios por Matéria (Questões Acertadas e Erradas) */}
-        <div className="bg-[#0F172A] border border-[#1E293B] rounded p-6 shadow-sm lg:col-span-2" id="materia-accuracy-panel">
+        <div className="bg-[#0F172A] border border-[#1E293B] rounded min-w-0 p-4 sm:p-6 shadow-sm lg:col-span-2" id="materia-accuracy-panel">
           <h4 className="text-sm font-display font-bold uppercase tracking-widest text-[#E2E8F0] mb-5 border-b border-[#1E293B] pb-3 flex items-center gap-2">
             <Percent size={16} className="text-[#C5A059]" />
             Índice de Acertos e Erros por Disciplina (TCU Target)
           </h4>
-          <div className="overflow-x-auto" id="accuracy-table-container">
-            <table className="min-w-full text-[#E2E8F0] text-xs sm:text-sm">
+
+          {/* VISUALIZAÇÃO DESKTOP: TABELA COMPLETA */}
+          <div className="hidden md:block overflow-x-auto" id="accuracy-table-container">
+            <table className="min-w-[540px] w-full text-[#E2E8F0] text-xs sm:text-sm">
               <thead>
                 <tr className="border-b border-[#1E293B] text-[#64748B] text-[10px] sm:text-xs text-left uppercase tracking-widest font-mono">
                   <th className="py-3 px-3">Matéria</th>
@@ -1155,6 +1727,55 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
               </tbody>
             </table>
           </div>
+
+          {/* VISUALIZAÇÃO MOBILE (CARD LIST RESPONSIVO E TOUCH-FRIENDLY SEM SCROLL HORIZONTAL) */}
+          <div className="md:hidden space-y-2.5" id="accuracy-mobile-card-list">
+            {materiasPerformance.map(m => {
+              const mPerc = m.questoes > 0 ? Math.round((m.acertos / m.questoes) * 100) : 0;
+              const metaAtingida = m.questoes > 0 && mPerc >= m.metaAcertos;
+
+              return (
+                <div
+                  key={`mobile-card-${m.id}`}
+                  onClick={() => onSelectMateria(m.id)}
+                  className="bg-[#0C0E12] border border-[#1E293B] hover:border-[#C5A059]/40 p-3.5 rounded-xl transition-all active:scale-[0.98] cursor-pointer touch-manipulation"
+                >
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#1E293B]/60">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="px-1.5 py-0.5 text-[9px] font-mono font-black rounded text-white shrink-0" style={{ backgroundColor: m.cor }}>
+                        {m.sigla}
+                      </span>
+                      <span className="font-semibold text-xs text-white truncate">{m.nome}</span>
+                    </div>
+                    <span className="text-[10px] font-mono font-bold text-[#C5A059] bg-[#C5A059]/10 border border-[#C5A059]/20 px-2 py-0.5 rounded shrink-0">
+                      {m.ciclosContagem}x Ciclos
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-2 text-center font-mono text-[10px]">
+                    <div className="bg-[#1E293B]/40 p-1.5 rounded">
+                      <span className="text-[8px] text-[#64748B] block uppercase">Resolvidas</span>
+                      <strong className="text-white text-xs">{m.questoes}</strong>
+                    </div>
+                    <div className="bg-[#1E293B]/40 p-1.5 rounded">
+                      <span className="text-[8px] text-emerald-400 block uppercase">Acertos</span>
+                      <strong className="text-emerald-400 text-xs">+{m.acertos}</strong>
+                    </div>
+                    <div className="bg-[#1E293B]/40 p-1.5 rounded">
+                      <span className="text-[8px] text-rose-400 block uppercase">Erros</span>
+                      <strong className="text-rose-400 text-xs">-{m.erros}</strong>
+                    </div>
+                    <div className="bg-[#1E293B]/40 p-1.5 rounded">
+                      <span className="text-[8px] text-[#64748B] block uppercase">Aproveit.</span>
+                      <strong className={`text-xs ${metaAtingida ? 'text-emerald-400' : m.questoes > 0 ? 'text-amber-400' : 'text-slate-400'}`}>
+                        {m.questoes > 0 ? `${mPerc}%` : '-'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
           
           <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded mt-4 text-[11px] text-[#94A3B8] leading-relaxed flex items-start gap-2.5">
             <AlertTriangle size={15} className="text-[#C5A059] shrink-0 mt-0.5" />
@@ -1165,6 +1786,39 @@ export default function DashboardStats({ materias, historico, onSelectMateria, i
         </div>
 
       </div>
+
+      {/* MODAL / SUBVISÃO OVERLAY DO GUIA DE ESTUDOS (PRESERVA O COCKPIT 100% MONTADO) */}
+      {mostrarGuia && (
+        <div 
+          className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-md animate-fade-in"
+          id="guia-estudos-modal-overlay"
+        >
+          <div className="bg-[#0C0E12] border border-[#1E293B] rounded-2xl w-full max-w-6xl max-h-[94vh] flex flex-col shadow-2xl overflow-hidden relative">
+            {/* Barra superior de controle do modal */}
+            <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 bg-[#0F172A] border-b border-[#1E293B] shrink-0">
+              <div className="flex items-center gap-2">
+                <BookMarked size={16} className="text-[#C5A059]" />
+                <span className="font-display font-bold text-white text-xs sm:text-sm uppercase tracking-wider">
+                  Guia de Estudos Estratégico (TCU Controle 3.0)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => alternarGuia(false)}
+                className="px-3 py-1.5 bg-[#1E293B] hover:bg-rose-950/60 text-slate-300 hover:text-rose-400 border border-[#2D3748] hover:border-rose-500/40 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+                title="Fechar Guia e Retornar ao Cockpit"
+              >
+                <X size={14} /> Fechar Guia
+              </button>
+            </div>
+
+            {/* Conteúdo rolável do Guia */}
+            <div className="flex-1 overflow-y-auto p-3 sm:p-6 custom-scrollbar">
+              <GuiaEstudos onVoltar={() => alternarGuia(false)} materias={materias} />
+            </div>
+          </div>
+        </div>
+      )}
 
     </div>
   );

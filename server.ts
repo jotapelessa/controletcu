@@ -7,14 +7,18 @@ import dotenv from "dotenv";
 import rateLimit from "express-rate-limit";
 import * as cheerio from 'cheerio';
 import { createClient } from "@supabase/supabase-js";
-import { gerarResumoTendencias14Dias, DIRETRIZ_ANTI_ALUCINACAO } from "./src/utils/iaPromptUtils.ts";
+import { buildCoachPrompt, MODELOS_GEMINI_FALLBACK } from "./src/utils/iaPromptUtils.ts";
 import { MATERIAS_PADRAO, MATERIAS_ALIASES } from "./src/data.ts";
 import { calcularMetricasConsolidadas } from "./src/utils/metricasConsolidadas.ts";
 import { getHojeBrasiliaStr, formatarDataBrasilia } from "./src/utils/dateUtils.ts";
+import { mapearQuestaoParaTCU } from "./src/utils/qconcursosAutoMapper.ts";
+import { mesclarRevisoes } from "./src/utils/revisaoMerger.ts";
+import { filtrarLogsQConcursosValidados, isGhostQConcursosLog, isLogQConcursos, mergeHistoricoLogs } from "./src/utils/historicoMerger.ts";
 
 dotenv.config();
 
 const app = express();
+app.set('trust proxy', 1);
 
 // =========================================================================
 // Middleware CORS irrestrito para extensões e requisições locais
@@ -56,14 +60,9 @@ const ai = new GoogleGenAI({
 });
 
 // =========================================================================
-// CADEIA DE RESILIÊNCIA GEMINI (MULTI-MODELOS ATIVOS)
+// CADEIA DE RESILIÊNCIA GEMINI (MULTI-MODELOS ATIVOS - SSOT)
 // =========================================================================
-export const CADEIA_MODELOS_GEMINI = [
-  'gemini-2.5-flash',
-  'gemini-3.5-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview'
-];
+export const CADEIA_MODELOS_GEMINI = [...MODELOS_GEMINI_FALLBACK];
 
 export interface ChamadaGeminiParams {
   apiKey: string;
@@ -71,6 +70,7 @@ export interface ChamadaGeminiParams {
   config?: any;
   contextoLog?: string;
   modelos?: string[];
+  retryDelayMs?: number;
 }
 
 export interface ChamadaGeminiResult {
@@ -80,13 +80,20 @@ export interface ChamadaGeminiResult {
   rawResponse?: any;
 }
 
+function isErroGeminiTransitorio(errMsg: string, causeMsg: string, statusMsg: string, statusNum: number): boolean {
+  if (statusNum === 404 || statusNum === 400 || statusNum === 403) return false;
+  if (statusNum === 503 || statusNum === 429 || statusNum === 500 || statusNum === 502 || statusNum === 504) return true;
+  return /fetch failed|EAI_AGAIN|ETIMEDOUT|ECONNRESET|ENOTFOUND|Tempo limite|UNAVAILABLE|overloaded|high demand|429|503/i.test(`${errMsg} ${causeMsg} ${statusMsg}`);
+}
+
 export async function executarChamadaGeminiResiliente(params: ChamadaGeminiParams): Promise<ChamadaGeminiResult> {
   const {
     apiKey,
     contents,
     config,
     contextoLog = "Gemini",
-    modelos = CADEIA_MODELOS_GEMINI
+    modelos = CADEIA_MODELOS_GEMINI,
+    retryDelayMs = 1200
   } = params;
 
   if (!apiKey) {
@@ -103,32 +110,63 @@ export async function executarChamadaGeminiResiliente(params: ChamadaGeminiParam
   });
 
   let ultimoErro: any = null;
+  const errosPorModelo: string[] = [];
 
   for (const model of modelos) {
-    try {
-      const response = await aiClient.models.generateContent({
-        model,
-        contents,
-        ...(config ? { config } : {})
-      });
+    let abortCadeia = false;
+    for (let tentativa = 1; tentativa <= 2; tentativa++) {
+      try {
+        const response = await aiClient.models.generateContent({
+          model,
+          contents,
+          ...(config ? { config } : {})
+        });
 
-      const text = response.text || "";
-      if (!text || text.trim().length === 0) {
-        throw new Error(`Resposta vazia ou bloqueada do modelo ${model}`);
+        const text = response.text || "";
+        if (!text || text.trim().length === 0) {
+          throw new Error(`Resposta vazia ou bloqueada do modelo ${model}`);
+        }
+        console.log(`[${contextoLog}] Requisição atendida com sucesso pelo modelo: ${model} (tentativa ${tentativa})`);
+        return {
+          text,
+          modeloUtilizado: model,
+          usageMetadata: (response as any).usageMetadata,
+          rawResponse: response
+        };
+      } catch (err: any) {
+        ultimoErro = err;
+        const statusMsg = err?.status || err?.code || err?.cause?.code || "";
+        const errMsg = err?.message || String(err);
+        const causeMsg = err?.cause?.message || "";
+        const statusNum = Number(err?.status ?? err?.code);
+
+        if (statusNum === 400 || statusNum === 403) {
+          errosPorModelo.push(`${model}${statusMsg ? ` (${statusMsg})` : ''}: ${errMsg}`);
+          console.warn(`[${contextoLog}] Erro fatal (${statusNum}) com modelo ${model}: ${errMsg}. Abortando fallback.`);
+          abortCadeia = true;
+          break;
+        }
+
+        const transitorio = isErroGeminiTransitorio(errMsg, causeMsg, String(statusMsg), statusNum);
+        if (transitorio && tentativa === 1) {
+          console.warn(`[${contextoLog}] Falha transitória com ${model} (${statusMsg}): ${errMsg}. Repetindo em ${retryDelayMs}ms...`);
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
+
+        errosPorModelo.push(`${model}${statusMsg ? ` (${statusMsg})` : ''}: ${errMsg}`);
+        console.warn(`[${contextoLog}] Falha com modelo ${model} (${statusMsg}): ${errMsg}. Tentando próximo modelo...`);
+        break;
       }
-      console.log(`[${contextoLog}] Requisição atendida com sucesso pelo modelo: ${model}`);
-      return {
-        text,
-        modeloUtilizado: model,
-        usageMetadata: (response as any).usageMetadata,
-        rawResponse: response
-      };
-    } catch (err: any) {
-      ultimoErro = err;
-      const statusMsg = err?.status || err?.code || "";
-      const errMsg = err?.message || String(err);
-      console.warn(`[${contextoLog}] Falha com modelo ${model} (${statusMsg}): ${errMsg}. Tentando próximo modelo...`);
     }
+    if (abortCadeia) break;
+  }
+
+  if (errosPorModelo.length > 0) {
+    const erroAgregado: any = new Error(`[${contextoLog}] Falha na cadeia Gemini: ${errosPorModelo.join(' | ')}`);
+    if (ultimoErro?.status) erroAgregado.status = ultimoErro.status;
+    if (ultimoErro?.code) erroAgregado.code = ultimoErro.code;
+    throw erroAgregado;
   }
 
   throw ultimoErro || new Error(`[${contextoLog}] Todos os modelos da cadeia falharam.`);
@@ -196,7 +234,21 @@ app.post("/api/diagnostico", limiter, async (req, res) => {
       return res.status(401).json({ success: false, error: "Acesso não autorizado. Sessão inválida ou expirada." });
     }
 
-    const { materias, simulados, historico, totalHoras, totalQuestoes, totalAcertos, ciclo, revisoes, planejamentoSemanal, redacoes, horasPeriodizadas } = req.body;
+    const {
+      materias = [],
+      simulados = [],
+      historico = [],
+      totalHoras = 0,
+      totalQuestoes = 0,
+      totalAcertos = 0,
+      ciclo,
+      revisoes = [],
+      ciclosFechadosBase = 0,
+      metaPadrao,
+      planejamentoSemanal,
+      redacoes = [],
+      horasPeriodizadas
+    } = req.body;
 
     const geminiKey = (req.headers['x-gemini-api-key'] as string) || process.env.GEMINI_API_KEY || process.env.API_KEY;
 
@@ -207,209 +259,37 @@ app.post("/api/diagnostico", limiter, async (req, res) => {
       });
     }
 
-    // ACH-01 / ACH-35: Motor Canônico de Consolidação (SSOT) garantindo paridade total com o painel e estatísticas
+    const parsedMetaPadrao = Number(metaPadrao);
+    const metaPadraoValida = Number.isFinite(parsedMetaPadrao) && parsedMetaPadrao >= 50 && parsedMetaPadrao <= 100
+      ? Math.round(parsedMetaPadrao)
+      : undefined;
+
+    // ACH-01 / ACH-35 / AUD-REV-02: Motor Canônico de Consolidação (SSOT) garantindo paridade total com o painel e estatísticas
     const metricasConsolidadas = calcularMetricasConsolidadas(
       materias,
       historico,
-      {},
+      {
+        ciclosFechadosBase: Number(ciclosFechadosBase) || 0,
+        ...(metaPadraoValida !== undefined ? { metaPadrao: metaPadraoValida } : {})
+      },
       simulados,
       redacoes
     );
 
-    let piorMateriaNome = "Nenhuma";
-    let piorMateriaSigla = "";
-    let piorMateriaAcerto = 100;
-
-    const materiasPerformance = metricasConsolidadas.porMateria.map((pm: any) => {
-      const taxaAcerto = pm.taxaAcerto;
-      const meta = pm.metaAcertos;
-
-      if (pm.questoes > 0 && taxaAcerto < piorMateriaAcerto) {
-        piorMateriaAcerto = taxaAcerto;
-        piorMateriaNome = pm.nome;
-        piorMateriaSigla = pm.sigla;
-      }
-
-      return {
-        id: pm.id,
-        nome: pm.nome,
-        sigla: pm.sigla,
-        concluidas: pm.aulasConcluidas,
-        totalAulas: pm.aulasQuantidade,
-        finalQuestoes: pm.questoes,
-        taxaAcerto,
-        meta,
-        ciclosContagem: pm.ciclosContagem
-      };
+    const prompt = buildCoachPrompt({
+      materias,
+      metricasConsolidadas,
+      historico,
+      simulados,
+      revisoes,
+      redacoes,
+      ciclo,
+      planejamentoSemanal,
+      horasPeriodizadas,
+      totalHoras,
+      totalQuestoes,
+      totalAcertos
     });
-
-    const totalQuestoesCanonico = metricasConsolidadas.geral.totalQuestoes;
-    const totalHorasCanonico = metricasConsolidadas.geral.totalHoras;
-    const totalAcertosCanonico = metricasConsolidadas.geral.totalAcertos;
-    const taxaAcertoGeralCanonico = metricasConsolidadas.geral.taxaAcertoGeral;
-
-    let pontoMaisVulneravelTexto = "";
-    if (!totalQuestoesCanonico || totalQuestoesCanonico === 0) {
-      pontoMaisVulneravelTexto = "Nenhum registro de questões ainda no histórico";
-    } else if (piorMateriaNome === "Nenhuma" || piorMateriaAcerto === 100) {
-      pontoMaisVulneravelTexto = "Excelente assertividade inicial (100% de acerto nas matérias treinadas)";
-    } else {
-      pontoMaisVulneravelTexto = `${piorMateriaNome} (${piorMateriaSigla}) com ${Math.round(piorMateriaAcerto)}% de acerto`;
-    }
-
-    const materiasResumo = materiasPerformance.map((m: any) => {
-      const statusMeta = m.finalQuestoes > 0 
-        ? (m.taxaAcerto >= m.meta ? `✅ Meta Atingida` : `⚠️ Abaixo da meta (${m.meta}%)`)
-        : `Sem questões`;
-      return `- **${m.nome} (${m.sigla})**: ${m.concluidas}/${m.totalAulas} aulas concluídas. Questões: ${m.finalQuestoes}, Acerto: ${m.taxaAcerto}% (Meta TCU Target: ${m.meta}%) - ${statusMeta} | Ciclos concluídos: ${m.ciclosContagem}x`;
-    }).join("\n");
-
-    const vezesEditalCiclado = materiasPerformance.length > 0
-      ? Math.min(...materiasPerformance.map((m: any) => m.ciclosContagem))
-      : 0;
-    const materiasZeradas = materiasPerformance.filter((m: any) => m.ciclosContagem === 0);
-
-
-    const simuladosResumo = simulados && simulados.length > 0
-      ? simulados.map((s: any) => `- **${s.titulo}** (${s.data}): ${s.questoesAcertadas}/${s.totalQuestoes} acertos (${Math.round((s.questoesAcertadas/s.totalQuestoes)*100)}%)`).join("\n")
-      : "Nenhum simulado cadastrado ainda.";
-
-    const redacoesResumo = redacoes && redacoes.length > 0
-      ? redacoes.slice(0, 5).map((r: any) => `- **${r.concurso || 'TCU'}** (${r.banca || 'FGV'} - ${r.tipo}): Nota ${r.notaGlobal} | Tema: "${r.tema}" (${new Date(r.dataCriacao || r.created_at).toLocaleDateString('pt-BR')})`).join("\n")
-      : "Nenhuma redação discursiva realizada ainda.";
-
-    const cicloResumo = ciclo && ciclo.itens && ciclo.itens.length > 0
-      ? `Ciclo: "${ciclo.nome}", contendo ${ciclo.itens.length} matérias coordenadas. Ponteiro atual: ${ciclo.itens[ciclo.itemAtualIndice]?.materiaId || 'Início'}. Edital ciclado integralmente: ${vezesEditalCiclado} vezes. Disciplinas zeradas no ciclo: ${materiasZeradas.length > 0 ? materiasZeradas.map((m: any) => m.sigla).join(', ') : 'Nenhuma'}.`
-      : "Ciclo de estudos não configurado.";
-
-    const hojeBrasilia = getHojeBrasiliaStr();
-    const revisoesList = Array.isArray(revisoes) ? revisoes : [];
-    const revPendentes = revisoesList.filter((r: any) => !r.concluida);
-    const revAtrasadas = revPendentes.filter((r: any) => {
-      const dataAlvoStr = formatarDataBrasilia(r.dataRevisaoAlvo);
-      return dataAlvoStr && dataAlvoStr < hojeBrasilia;
-    });
-    const revParaHoje = revPendentes.filter((r: any) => {
-      const dataAlvoStr = formatarDataBrasilia(r.dataRevisaoAlvo);
-      return dataAlvoStr === hojeBrasilia;
-    });
-    const revisoesResumo = `Total: ${revisoesList.length} revisões cadastradas. Pendentes: ${revPendentes.length} (Para hoje: ${revParaHoje.length}, Atrasadas: ${revAtrasadas.length}), Dominadas/Concluídas: ${revisoesList.length - revPendentes.length}.`;
-
-    const hp = horasPeriodizadas || {};
-    const periodizadasResumo = `- **Hoje**: ${(hp.hoje ?? 0).toFixed(1)}h de estudo ativo, ${hp.questoesHoje ?? 0} questões resolvidas (${hp.acertosHoje ?? 0} acertos).
-- **Últimos 7 dias**: ${(hp.semana ?? 0).toFixed(1)}h de estudo ativo, ${hp.questoesSemana ?? 0} questões resolvidas (${hp.questoesSemana > 0 ? Math.round(((hp.acertosSemana ?? 0) / hp.questoesSemana) * 100) : 0}% de assertividade).
-- **Últimos 30 dias**: ${(hp.mes ?? 0).toFixed(1)}h acumuladas.`;
-
-    const cronogramaResumo = planejamentoSemanal && typeof planejamentoSemanal === 'object'
-      ? `Meta semanal de estudo: ${planejamentoSemanal.cargaHorariaSemanal ?? planejamentoSemanal.horasMetaSemanal ?? 30}h planejadas. Carga cumprida nos últimos 7 dias: ${(hp.semana ?? 0).toFixed(1)}h.`
-      : `Carga cumprida nos últimos 7 dias: ${(hp.semana ?? 0).toFixed(1)}h.`;
-
-    const tendencias14d = gerarResumoTendencias14Dias(materias, historico);
-
-    // ACH-SUPERFLASH: Extração analítica dos dados de Repetição Espaçada FSRS-5 (SuperFlash TCU Android)
-    const logsFlashcards = (historico || []).filter((h: any) => h && (h.tipo === 'Flashcards' || h.tipo === 'Revisão'));
-    const horasFlashTotal = logsFlashcards.reduce((acc: number, h: any) => acc + (h.duracaoMinutos || (h as any).tempoEstudoMinutos || 0), 0) / 60;
-    const cardsFlashTotal = logsFlashcards.reduce((acc: number, h: any) => acc + (h.questoesResolvidas || (h as any).questoes || 0), 0);
-    const acertosFlashTotal = logsFlashcards.reduce((acc: number, h: any) => acc + (h.questoesAcertadas || (h as any).acertos || 0), 0);
-    const taxaRetencaoFlashGeral = cardsFlashTotal > 0 ? Math.round((acertosFlashTotal / cardsFlashTotal) * 100) : 0;
-    
-    // Agregação por disciplina de Flashcards
-    const flashcardPorMateriaResumo = materias.map((m: any) => {
-      const canonicalMId = MATERIAS_ALIASES[m.id] || m.id;
-      const logsMat = logsFlashcards.filter((h: any) => {
-        const hId = MATERIAS_ALIASES[h.materiaId] || h.materiaId;
-        return hId === canonicalMId || h.materiaId === m.sigla;
-      });
-      if (logsMat.length === 0) return null;
-      const q = logsMat.reduce((acc: number, curr: any) => acc + (curr.questoesResolvidas || 0), 0);
-      const a = logsMat.reduce((acc: number, curr: any) => acc + (curr.questoesAcertadas || 0), 0);
-      const min = logsMat.reduce((acc: number, curr: any) => acc + (curr.duracaoMinutos || 0), 0);
-      const taxa = q > 0 ? Math.round((a / q) * 100) : 0;
-      return `- **${m.nome} (${m.sigla})**: ${logsMat.length} sessões (${(min / 60).toFixed(1)}h), ${q} cards revisados (${taxa}% de retenção ativa).`;
-    }).filter(Boolean).join("\n");
-
-    const flashcardsResumoTexto = logsFlashcards.length > 0
-      ? `Total acumulado em Flashcards: ${horasFlashTotal.toFixed(1)}h em ${logsFlashcards.length} sessões de repetição espaçada. Total de ${cardsFlashTotal} cards respondidos com ${taxaRetencaoFlashGeral}% de retenção FSRS-5.\n${flashcardPorMateriaResumo || 'Sessões distribuídas no baralho geral.'}`
-      : "Nenhuma sessão de flashcards do SuperFlash TCU sincronizada ainda.";
-
-    // Agregação de Questões do QConcursos (Extensão Chrome)
-    const logsQconcursos = (historico || []).filter((h: any) => h && h.tipo === 'Questões' && (String(h.id || '').startsWith('qc_') || String(h.comentarios || '').toLowerCase().includes('qconcursos') || h.origem === 'qconcursos'));
-    const qcTotalQ = logsQconcursos.reduce((acc: number, h: any) => acc + (h.questoesResolvidas || 1), 0);
-    const qcTotalA = logsQconcursos.reduce((acc: number, h: any) => acc + (h.questoesAcertadas || 0), 0);
-    const qcTotalE = logsQconcursos.reduce((acc: number, h: any) => acc + (h.questoesErradas || 0), 0);
-    const qcTaxa = qcTotalQ > 0 ? Math.round((qcTotalA / qcTotalQ) * 100) : 0;
-    const qcHoras = (logsQconcursos.reduce((acc: number, h: any) => acc + (h.duracaoMinutos || 2), 0) / 60).toFixed(1);
-
-    const qconcursosResumoTexto = logsQconcursos.length > 0
-      ? `Total resolvido no QConcursos: ${qcTotalQ} questões (${qcTotalA} acertos, ${qcTotalE} erros | ${qcTaxa}% de assertividade bruta em bancas Cebraspe/FGV ao longo de ${qcHoras}h).`
-      : "Nenhuma questão da extensão QConcursos registrada ainda.";
-
-    const prompt = `Você é um Coach e Mentor altamente especializado no concurso de Auditor Federal de Controle Externo do TCU (Tribunal de Contas da União), a carreira de auditoria e controle mais exigente do país.
-Analise a telemetria integral de todas as áreas da plataforma do aluno (Painel Geral, Ciclo de Estudos, Histórico de Ciclos, Cronograma Semanal, Material do Estratégia, Revisões Espaçadas, Simulados da Banca, Redações Discursivas, Flashcards SRS Mobile FSRS-5 e Questões de Prova do QConcursos) e elabore um diagnóstico tático completo de alto impacto.
-
-### 1. Repartição de Horas Periodizadas (Gráfico Horizontal de Foco):
-${periodizadasResumo}
-
-### 2. Status do Ciclo de Estudos e Histórico de Ciclos:
-${cicloResumo}
-- Total de sessões/blocos de foco coordenados: ${(historico || []).length} sessões.
-
-### 3. Índice de Acertos e Erros por Disciplina (TCU Target - 90% a 95%):
-${materiasResumo}
-- Ponto mais vulnerável no momento: ${pontoMaisVulneravelTexto}.
-- Média geral de todas as matérias (Consolidada SSOT): ${taxaAcertoGeralCanonico}% (${totalAcertosCanonico} acertos em ${totalQuestoesCanonico} questões resolvidas ao longo de ${(totalHorasCanonico ?? 0).toFixed(1)}h de estudo).
-
-### 4. Curva do Esquecimento e Revisões Espaçadas:
-${revisoesResumo}
-
-### 5. Cronograma Semanal e Ritmo de Execução:
-${cronogramaResumo}
-
-### 6. Simulados da Banca:
-${simuladosResumo}
-
-### 7. Mentor de Redação IA (Treinamento Discursivo):
-${redacoesResumo}
-
-### 8. Telemetria e Tendências dos Últimos 14 Dias:
-${tendencias14d.promptSecaoTendencias}
-
-### 9. Telemetria do SuperFlash TCU (Flashcards SRS - Algoritmo FSRS-5):
-${flashcardsResumoTexto}
-
-### 10. Telemetria de Questões Reais de Prova (QConcursos - Extensão Chrome):
-${qconcursosResumoTexto}
-
-### DIRETRIZ DE ISOLAMENTO DOS 3 PILARES DE ESTUDO:
-Você deve analisar e orientar o estudante mantendo a separação clara e objetiva entre os 3 pilares:
-1. TCU Local (Aulas em PDF, Cronograma Semanal e Teoria Base);
-2. SuperFlash TCU (Fixação e retenção de longo prazo com FSRS-5);
-3. QConcursos (Treinamento prático de prova com questões de bancas reais Cebraspe/FGV).
-NUNCA trate revisões rápidas de flashcards como se fossem questões de prova ou teoria! Cruze os dados para orientar estrategicamente o aluno: se ele fechou a teoria no Estratégia, como está sua retenção no SuperFlash e qual sua assertividade real nas questões do QConcursos.
-
-${DIRETRIZ_ANTI_ALUCINACAO}
-
----
-
-### Instruções Cruciais de Estrutura da Resposta:
-Você deve estruturar seu laudo técnico exatamente com os delimitadores de tag indicados abaixo. Não coloque nenhum texto fora delas:
-
-[DIAGNOSTICO_GERAL]
-(Apresente uma análise holística da evolução do aluno. Avalie as Horas Periodizadas (Hoje vs 7 dias vs 30 dias), o ritmo no Cronograma Semanal, a velocidade de cobertura do edital e o volume de sessões coordenadas do Ciclo de Estudos. Destaque se o ritmo atual é sustentável para a aprovação no TCU.)
-
-[ALERTA_FRAQUEZA]
-(Identifique pontualmente as maiores ameaças estatísticas: matérias abaixo da meta TCU Target de 90-95%, disciplinas negligenciadas ou zeradas no ciclo, revisões espaçadas vencidas/atrasadas com quebra da curva do esquecimento e defasagem no treino discursivo de redação.)
-
-[RECOMENDACOES]
-(Forneça diretrizes práticas de engenharia de estudos: como reorganizar os blocos de 90 minutos do ciclo, calibrar as revisões atrasadas de 24h/7d/30d, elevar a assertividade nas disciplinas-chave como Controle Externo/AFO/Auditoria e equilibrar o tempo entre resolução de questões e confecção de peças/redações discursivas.)
-
-[PASSOS]
-- [ ] Passo 1
-- [ ] Passo 2
-- [ ] Passo 3
-(Defina 3 passos de ação corretiva de implementação imediata para o dia de hoje. Use estritamente o formato de tarefas do Markdown: "- [ ] Texto do passo").
-
-Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto padrão de desempenho exigido pelo TCU.`;
 
     const geminiRes = await executarChamadaGeminiResiliente({
       apiKey: geminiKey,
@@ -447,7 +327,7 @@ app.post("/api/analisar-edital", limiter, async (req, res) => {
       return res.status(401).json({ success: false, error: "Acesso não autorizado. Sessão inválida ou expirada." });
     }
 
-    const { editalText } = req.body;
+    const { editalText, contextoPlanoEstudos } = req.body;
     if (!editalText || editalText.trim() === '') {
       return res.status(400).json({ success: false, error: "O texto do edital não pode estar vazio." });
     }
@@ -515,7 +395,7 @@ Texto do Edital para Análise:
 """
 ${editalText}
 """
-
+${typeof contextoPlanoEstudos === 'string' && contextoPlanoEstudos.trim() ? `\nCONTEXTO DO PLANO DE ESTUDOS ATUAL DO ALUNO (cruzamento tópico-a-tópico):\n${contextoPlanoEstudos}\n` : ''}
 Retorne o JSON conforme a estrutura abaixo:
 {
   "identificacao": {
@@ -1010,7 +890,7 @@ SUA MISSÃO:
 4. Para CADA bloco de aula no Markdown extrair:
    - "numeroDetectadoTexto": número original da aula escrito no Markdown (ex: 1).
    - "tituloDetectadoTexto": título original extraído do cabeçalho da aula no texto.
-   - "professorDetectado": nome do professor identificado (ex: "Prof. Fábio Ramos", "Prof. João Trindade", "Prof. Herbert Almeida", "Prof. Antônio Daud Jr" ou null).
+   - "professorDetectado": nome completo e limpo do professor identificado no texto ou cabeçalho "Professor: ..." de QUALQUER matéria (ex: "Prof.ª Luciana de Paula Marinho", "Prof. Ricardo Vale e Profa. Nádia Carolina", "Prof. João Trindade", "Prof. Herbert Almeida", "Prof. Antônio Daud Jr", "Guilherme Sant'Anna e Tonyvan de Carvalho Oliveira", etc.). Só retorne null se realmente não houver nenhum nome de professor no texto.
    - "aulaNumeroDestino": número da aula na grade cadastrada que realmente aborda este conteúdo temático (ex: 16 se for a primeira aula do João Trindade).
    - "aulaIdDestino": id da aula na grade cadastrada (ex: "CON_16") se corresponder a uma existente; OU a string "nova" se for um conteúdo inédito não coberto pelas aulas cadastradas.
    - "tituloSugerido": título padronizado e didático sugerido para a aula.
@@ -1043,17 +923,6 @@ Responda ESTRITAMENTE em formato JSON com o seguinte schema:
       "justificativa": "Mapeado para o módulo do Prof. João Trindade na Aula 16 (CON_16).",
       "tags": ["constitucional", "trindade", "cf88"],
       "topicos": [
-        {
-          "ordem": 1,
-          "titulo": "Nome do Tópico",
-          "paginaInicio": 1,
-          "paginaFim": 15,
-          "tags": ["termo1"]
-        }
-      ]
-    }
-  ]
-}
         {
           "ordem": 1,
           "titulo": "Nome do Tópico",
@@ -1206,10 +1075,66 @@ interface LiveSyncClient {
   res: express.Response;
 }
 
+const SERVER_BOOT_ID = `boot_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+const LIVE_SYNC_SNAPSHOT_PATH = path.join(process.cwd(), ".live_sync_snapshot.json");
+
 const liveSyncClients = new Map<string, LiveSyncClient>();
 const latestLiveSyncState = new Map<string, any>();
 const deletedLogIdsByUser = new Map<string, Set<string>>();
 let liveSyncRevision = 0;
+let saveSnapshotTimer: NodeJS.Timeout | null = null;
+
+function loadLiveSyncSnapshot() {
+  try {
+    if (!fs.existsSync(LIVE_SYNC_SNAPSHOT_PATH)) return;
+    const raw = fs.readFileSync(LIVE_SYNC_SNAPSHOT_PATH, "utf-8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.liveSyncRevision === "number" && parsed.liveSyncRevision > liveSyncRevision) {
+      liveSyncRevision = parsed.liveSyncRevision;
+    }
+    if (parsed?.states && typeof parsed.states === "object") {
+      for (const [k, v] of Object.entries(parsed.states)) {
+        if (v) latestLiveSyncState.set(k, v);
+      }
+    }
+    if (parsed?.deletedLogIds && typeof parsed.deletedLogIds === "object") {
+      for (const [k, arr] of Object.entries(parsed.deletedLogIds)) {
+        if (Array.isArray(arr)) {
+          deletedLogIdsByUser.set(k, new Set(arr.map(String)));
+        }
+      }
+    }
+    console.log(`[LiveSync] Snapshot restaurado do disco (revision=${liveSyncRevision}, states=${latestLiveSyncState.size})`);
+  } catch (err) {
+    console.warn("[LiveSync] Aviso ao carregar snapshot:", err);
+  }
+}
+
+function scheduleSaveLiveSyncSnapshot() {
+  if (saveSnapshotTimer) {
+    clearTimeout(saveSnapshotTimer);
+  }
+  saveSnapshotTimer = setTimeout(() => {
+    saveSnapshotTimer = null;
+    try {
+      const statesObj: Record<string, any> = {};
+      for (const [k, v] of latestLiveSyncState.entries()) {
+        statesObj[k] = v;
+      }
+      const deletedObj: Record<string, string[]> = {};
+      for (const [k, s] of deletedLogIdsByUser.entries()) {
+        deletedObj[k] = Array.from(s);
+      }
+      const tmpPath = `${LIVE_SYNC_SNAPSHOT_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ liveSyncRevision, states: statesObj, deletedLogIds: deletedObj }));
+      fs.renameSync(tmpPath, LIVE_SYNC_SNAPSHOT_PATH);
+    } catch (err) {
+      console.warn("[LiveSync] Aviso ao salvar snapshot:", err);
+    }
+  }, 400);
+}
+
+loadLiveSyncSnapshot();
 
 function getDeletedLogIdsSet(userId: string): Set<string> {
   const set = new Set<string>();
@@ -1288,6 +1213,7 @@ function computeAuthoritativeState(packet: any, overrideScope?: string) {
 
   return {
     ...packet,
+    serverBootId: SERVER_BOOT_ID,
     scope: overrideScope || packet.scope || "full",
     lastPushScope: packet.scope || "full",
     serverNowMs: nowMs,
@@ -1425,7 +1351,7 @@ app.get("/api/version", (_req, res) => {
     // fallback
   }
   return res.json({
-    version: "v25-20261108",
+    version: "v42-20261119",
     bundleHash,
     timestamp: Date.now(),
   });
@@ -1433,12 +1359,36 @@ app.get("/api/version", (_req, res) => {
 
 app.get("/api/live-sync/state", (req, res) => {
   const userId = String(req.query.userId || "default");
+  const knownRevision = Number(req.query.knownRevision || 0);
   const existingState = getExistingLiveState(userId);
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  const authState = computeAuthoritativeState(existingState, "full");
+  if (
+    knownRevision > 0 &&
+    authState &&
+    Number(authState.revision) === knownRevision
+  ) {
+    const c = authState.configuracoes || {};
+    return res.json({
+      success: true,
+      unchanged: true,
+      serverBootId: SERVER_BOOT_ID,
+      serverNowMs: authState.serverNowMs || Date.now(),
+      revision: authState.revision,
+      timer: {
+        timer_rodando: Boolean(c.timer_rodando),
+        timer_segundos: Number(c.timer_segundos) || 0,
+        timer_base_segundos: Number(c.timer_base_segundos ?? c.timer_segundos) || 0,
+        timer_modo_regressivo: Boolean(c.timer_modo_regressivo),
+        timer_anchor_server_ms: c.timer_anchor_server_ms || null,
+      },
+    });
+  }
   return res.json({
     success: true,
+    serverBootId: SERVER_BOOT_ID,
     serverNowMs: Date.now(),
-    state: computeAuthoritativeState(existingState, "full"),
+    state: authState,
   });
 });
 
@@ -1453,7 +1403,7 @@ app.get("/api/live-sync/stream", (req, res) => {
   res.setHeader("X-Accel-Buffering", "no"); // Desabilita buffering no Nginx para entrega instantânea
   res.flushHeaders?.();
 
-  res.write(`data: ${JSON.stringify({ type: "connected", clientId, serverNowMs: Date.now() })}\n\n`);
+  res.write(`data: ${JSON.stringify({ type: "connected", clientId, serverBootId: SERVER_BOOT_ID, serverNowMs: Date.now() })}\n\n`);
 
   // Envia imediatamente o estado autoritativo completo em memória para sincronizar ao abrir a página
   const existingState = getExistingLiveState(userId);
@@ -1591,6 +1541,7 @@ app.post("/api/live-sync/push", (req, res) => {
       materias,
       historico,
       simulados,
+      revisoes,
       redacoes,
       deletedLogIds,
     } = req.body || {};
@@ -1677,8 +1628,8 @@ app.post("/api/live-sync/push", (req, res) => {
             : prevConf.timer_limite_questoes || 50,
         data_prova: incomingConf.data_prova ?? prevConf.data_prova,
         meta_aulas_semana: incomingConf.meta_aulas_semana !== undefined
-          ? Math.max(1, Number(incomingConf.meta_aulas_semana) || 284)
-          : (prevConf.meta_aulas_semana ? Math.max(1, Number(prevConf.meta_aulas_semana) || 284) : 284),
+          ? Math.max(1, Number(incomingConf.meta_aulas_semana) || 6)
+          : (prevConf.meta_aulas_semana ? Math.max(1, Number(prevConf.meta_aulas_semana) || 6) : 6),
       };
     } else if (scope === "timer") {
       // Atualiza campos de cronômetro preservando intacto o gabarito que já esteja registrado no servidor
@@ -1711,7 +1662,26 @@ app.post("/api/live-sync/push", (req, res) => {
       };
 
       const incomingSec = Number(incomingConf.timer_segundos) || 0;
-      if (mergedConf.timer_rodando) {
+      const isStaticFullOverwriteOfRunningTimer =
+        Boolean(prevConf.timer_rodando) &&
+        mergedConf.timer_rodando === false &&
+        incomingSec > 0 &&
+        (
+          incomingSec === Number(prevConf.timer_base_segundos) ||
+          (incomingConf.timer_hora_inicio == null && prevConf.timer_hora_inicio != null)
+        );
+
+      if (isStaticFullOverwriteOfRunningTimer) {
+        const authPrev = computeAuthoritativeState(existing);
+        const currentAuthSec = Number(authPrev?.configuracoes?.timer_segundos) || 0;
+        mergedConf.timer_rodando = Boolean(authPrev?.configuracoes?.timer_rodando ?? true);
+        mergedConf.timer_anchor_server_ms = authPrev?.configuracoes?.timer_anchor_server_ms ?? prevConf.timer_anchor_server_ms;
+        mergedConf.timer_base_segundos = authPrev?.configuracoes?.timer_base_segundos ?? prevConf.timer_base_segundos;
+        mergedConf.timer_segundos = currentAuthSec;
+        mergedConf.timer_modo_regressivo = prevConf.timer_modo_regressivo;
+        mergedConf.timer_hora_inicio = prevConf.timer_hora_inicio;
+        mergedConf.timer_timestamp_inicio = prevConf.timer_timestamp_inicio;
+      } else if (mergedConf.timer_rodando) {
         let shouldReanchor = true;
         if (
           prevConf.timer_rodando &&
@@ -1743,7 +1713,26 @@ app.post("/api/live-sync/push", (req, res) => {
       };
 
       const incomingSec = Number(incomingConf.timer_segundos) || 0;
-      if (mergedConf.timer_rodando) {
+      const isStaticFullOverwriteOfRunningTimer =
+        Boolean(prevConf.timer_rodando) &&
+        mergedConf.timer_rodando === false &&
+        incomingSec > 0 &&
+        (
+          incomingSec === Number(prevConf.timer_base_segundos) ||
+          (incomingConf.timer_hora_inicio == null && prevConf.timer_hora_inicio != null)
+        );
+
+      if (isStaticFullOverwriteOfRunningTimer) {
+        const authPrev = computeAuthoritativeState(existing);
+        const currentAuthSec = Number(authPrev?.configuracoes?.timer_segundos) || 0;
+        mergedConf.timer_rodando = Boolean(authPrev?.configuracoes?.timer_rodando ?? true);
+        mergedConf.timer_anchor_server_ms = authPrev?.configuracoes?.timer_anchor_server_ms ?? prevConf.timer_anchor_server_ms;
+        mergedConf.timer_base_segundos = authPrev?.configuracoes?.timer_base_segundos ?? prevConf.timer_base_segundos;
+        mergedConf.timer_segundos = currentAuthSec;
+        mergedConf.timer_modo_regressivo = prevConf.timer_modo_regressivo;
+        mergedConf.timer_hora_inicio = prevConf.timer_hora_inicio;
+        mergedConf.timer_timestamp_inicio = prevConf.timer_timestamp_inicio;
+      } else if (mergedConf.timer_rodando) {
         let shouldReanchor = true;
         if (
           prevConf.timer_rodando &&
@@ -1770,7 +1759,7 @@ app.post("/api/live-sync/push", (req, res) => {
     }
 
     if (mergedConf.meta_aulas_semana !== undefined && mergedConf.meta_aulas_semana !== null) {
-      mergedConf.meta_aulas_semana = Math.max(1, Number(mergedConf.meta_aulas_semana) || 284);
+      mergedConf.meta_aulas_semana = Math.max(1, Number(mergedConf.meta_aulas_semana) || 6);
     }
 
     liveSyncRevision++;
@@ -1782,9 +1771,24 @@ app.post("/api/live-sync/push", (req, res) => {
     const effectiveMaterias = mergeAulasPreservandoTopicos(rawEffectiveMaterias, existing?.materias);
     const sanitizedCiclo = sanitizeIncomingCiclo(ciclo, existing?.ciclo, effectiveMaterias);
 
-    const incomingHistorico = historico !== undefined 
-      ? filterHistoricoLogs(historico, currentDeletedSet, targetUserId) 
+    const effectiveUidForMerge = targetUserId !== "default" ? targetUserId : existing?.userId;
+    const incomingHistorico = historico !== undefined
+      ? filterHistoricoLogs(
+          mergeHistoricoLogs(
+            Array.isArray(existing?.historico) ? existing.historico : [],
+            Array.isArray(historico) ? historico : [],
+            effectiveUidForMerge,
+            currentDeletedSet
+          ),
+          currentDeletedSet,
+          targetUserId
+        )
       : (existing?.historico ? filterHistoricoLogs(existing.historico, currentDeletedSet, targetUserId) : undefined);
+
+    const mergedRevisoes =
+      scope !== "gabarito" && scope !== "timer" && revisoes !== undefined
+        ? mesclarRevisoes(Array.isArray(revisoes) ? revisoes : [], existing?.revisoes || [])
+        : existing?.revisoes;
 
     const rawPacket = {
       type: "live_sync_update",
@@ -1800,6 +1804,7 @@ app.post("/api/live-sync/push", (req, res) => {
       materias: effectiveMaterias,
       historico: incomingHistorico,
       simulados: simulados !== undefined ? simulados : existing?.simulados,
+      revisoes: mergedRevisoes,
       redacoes: redacoes !== undefined ? redacoes : existing?.redacoes,
     };
 
@@ -1810,10 +1815,12 @@ app.post("/api/live-sync/push", (req, res) => {
       latestLiveSyncState.set(existing.userId, rawPacket);
     }
 
+    scheduleSaveLiveSyncSnapshot();
     const { authoritativePacket, deliveredCount } = broadcastLiveSync(rawPacket, targetUserId, senderDeviceId);
 
     return res.json({
       success: true,
+      serverBootId: SERVER_BOOT_ID,
       deliveredCount,
       revision: liveSyncRevision,
       serverNowMs: nowMs,
@@ -1880,9 +1887,9 @@ app.post("/api/live-sync/reset", (req, res) => {
   }
 });
 
-// Deduplicação em memória por chave `${qconcursos_id}_${resultado}` recente (TTL de 10 min) (ACH-26)
+// Deduplicação em memória e persistente por chave de idempotência (ACH-26 & MV3 Live Collector)
 const recentQuestoesDeduplication = new Map<string, number>();
-const DEDUP_TTL_MS = 10 * 60 * 1000;
+const DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas para garantir que F5 no mesmo dia civil não duplique
 
 function isQuestaoDuplicada(chave: string): boolean {
   const now = Date.now();
@@ -1898,202 +1905,227 @@ function isQuestaoDuplicada(chave: string): boolean {
   return false;
 }
 
-// Ingestão de questões da extensão QConcursos no fluxo central (ACH-26 & ACH-27)
+// Ingestão unificada e canônica do QConcursos Live Collector (Manifest V3)
+async function processarIngestaoQConcursos(reqBody: any) {
+  const {
+    questionId,
+    questaoId,
+    qconcursos_id,
+    id,
+    submissionId,
+    materiaRaw,
+    disciplinaQC,
+    topicosRaw,
+    assuntoQC,
+    tags,
+    banca,
+    ano,
+    orgao,
+    cargo,
+    formato,
+    resultado,
+    tempoGastoSegundos,
+    userId = "default",
+    timestamp
+  } = reqBody || {};
+
+  const qId = String(questionId || questaoId || qconcursos_id || id || "").trim();
+  const rawResultado = String(resultado || "").trim().toUpperCase();
+  const isAcerto = rawResultado === "ACERTO" || rawResultado === "CORRETO" || rawResultado === "TRUE";
+
+  if (!qId || !resultado) {
+    return { status: 400, body: { success: false, error: "questionId e resultado são obrigatórios" } };
+  }
+
+  // Tombstone de bloqueio incondicional para IDs conhecidos de testes ou seeds
+  const isTestOrGhostBatch = /^Q44447\d{2}$/i.test(qId) || qId === 'Q2049102' || qId === 'Q2345678';
+  if (isTestOrGhostBatch) {
+    console.log(`[QConcursos Live Collector] Questão de teste ${qId} descartada (tombstone).`);
+    return {
+      status: 200,
+      body: {
+        success: true,
+        tombstone: true,
+        message: `Questão de teste ${qId} descartada (tombstone).`,
+        questionId: qId
+      }
+    };
+  }
+
+  const targetUserId = String(userId || "default");
+  const hojeBrasilia = getHojeBrasiliaStr();
+  const subId = submissionId ? String(submissionId).trim() : "";
+  const idempotencyKey = subId
+    ? `qc_${targetUserId}_${subId}`
+    : `qc_${targetUserId}_${qId}_${hojeBrasilia}`;
+
+  // Checa duplicata persistida em existing.historico antes de inserir:
+  // - Quando `submissionId` está presente (v2.13.0+), permite re-tentativas intencionais na mesma questão
+  //   (ex.: 5 erros + 1 acerto = 6 logs), bloqueando apenas reenvios do mesmo `submissionId`.
+  // - Sem `submissionId`, mantém o bloqueio diário por questão para proteção contra F5/legado.
+  const existing = getExistingLiveState(targetUserId);
+  const existingHist = Array.isArray(existing?.historico) ? existing.historico : [];
+  const jaExisteNoHistoricoHoje = existingHist.some((h: any) => {
+    if (!h || !isLogQConcursos(h)) return false;
+    if (subId) {
+      return String(h.submissionId || '').trim() === subId;
+    }
+    const hDiaBrt = formatarDataBrasilia(h.data);
+    if (hDiaBrt !== hojeBrasilia) return false;
+    const hQid = String(h.questionId || '').trim();
+    if (hQid && hQid.toUpperCase() === qId.toUpperCase()) return true;
+    const hComent = String(h.comentarios || '');
+    return new RegExp(`\\b${qId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(hComent);
+  });
+
+  if (jaExisteNoHistoricoHoje || isQuestaoDuplicada(idempotencyKey)) {
+    console.log(`[QConcursos Live Collector] Duplicata bloqueada (F5 / duplo clique / histórico BRT): ${idempotencyKey}`);
+    return {
+      status: 200,
+      body: {
+        success: true,
+        duplicate: true,
+        alreadyProcessed: true,
+        message: "Questão já contabilizada hoje nesta sessão (No-Op anti-duplicação).",
+        questionId: qId,
+        idempotencyKey
+      }
+    };
+  }
+
+  // Auto-Mapper para 17 disciplinas e 284 aulas
+  const rawMat = materiaRaw || disciplinaQC || "Geral";
+  const rawTopicos = Array.isArray(topicosRaw) ? topicosRaw : (assuntoQC ? [assuntoQC] : []);
+  const mapeamento = mapearQuestaoParaTCU(rawMat, rawTopicos, existing?.materias || MATERIAS_PADRAO);
+
+  // Data canônica no fuso de Brasília
+  const agora = new Date();
+  const dataBrasilia = agora.toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }).replace(" ", "T") + "-03:00";
+
+  // Duração real em segundos (cap 1-600s) -> minutos
+  const hasTempoSeg = tempoGastoSegundos !== undefined && tempoGastoSegundos !== null && Number.isFinite(Number(tempoGastoSegundos));
+  const tempoSegNorm = hasTempoSeg ? Math.min(600, Math.max(1, Math.round(Number(tempoGastoSegundos)))) : undefined;
+  const duracaoMinutos = tempoSegNorm !== undefined ? Number((tempoSegNorm / 60).toFixed(2)) : 2;
+
+  // Formatação granular de metadados no comentário da questão
+  const detalheMeta: string[] = [];
+  if (banca && banca !== 'Banca' && banca !== 'Desconhecida') detalheMeta.push(banca);
+  if (ano) detalheMeta.push(ano);
+  if (orgao) detalheMeta.push(orgao);
+  if (cargo) detalheMeta.push(cargo);
+  const prefixoMeta = detalheMeta.length > 0 ? `[${detalheMeta.join(' • ')}] ` : (banca ? `[${banca}] ` : '');
+
+  // Gera o LogSessao consolidado
+  const logGerado = {
+    id: `qc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    data: dataBrasilia,
+    materiaId: mapeamento.materiaId,
+    aulaId: mapeamento.aulaId,
+    topicoId: mapeamento.topicoId,
+    ...(mapeamento.topicoTitulo ? { topicoTitulo: mapeamento.topicoTitulo } : {}),
+    mapeamentoConfianca: mapeamento.confianca,
+    duracaoMinutos,
+    ...(tempoSegNorm !== undefined ? { tempoGastoSegundos: tempoSegNorm } : {}),
+    questoesResolvidas: 1,
+    questoesAcertadas: isAcerto ? 1 : 0,
+    questoesErradas: isAcerto ? 0 : 1,
+    tipo: 'Questões',
+    origem: 'qconcursos',
+    banca: banca || 'Desconhecida',
+    ano: ano || '',
+    orgao: orgao || '',
+    cargo: cargo || '',
+    disciplinaQC: rawMat,
+    questionId: qId,
+    ...(subId ? { submissionId: subId } : {}),
+    topicosQC: rawTopicos,
+    tagsQC: Array.isArray(tags) ? tags : [],
+    comentarios: `QConcursos ${qId}: ${prefixoMeta}${rawTopicos.join(' > ') || rawMat}`.trim()
+  };
+
+  const novoHistorico = [...existingHist, logGerado];
+
+  liveSyncRevision++;
+  const nowMs = Date.now();
+  const updatedPacket = {
+    ...(existing || {}),
+    type: "live_sync_update",
+    revision: liveSyncRevision,
+    serverNowMs: nowMs,
+    scope: "full",
+    isExplicitUserAction: true,
+    userId: targetUserId !== "default" ? targetUserId : existing?.userId || "default",
+    senderDeviceId: "qconcursos_extension",
+    updatedAtMs: nowMs,
+    materias: existing?.materias,
+    historico: novoHistorico
+  };
+
+  latestLiveSyncState.set(targetUserId, updatedPacket);
+  latestLiveSyncState.set("default", updatedPacket);
+  if (existing?.userId && existing.userId !== "default") {
+    latestLiveSyncState.set(existing.userId, updatedPacket);
+  }
+  scheduleSaveLiveSyncSnapshot();
+
+  // 1. Broadcast do estado sincronizado
+  broadcastLiveSync(updatedPacket, targetUserId);
+
+  // 2. Broadcast de evento SSE dedicado
+  const syncEvent = {
+    type: "qconcursos_question_ingested",
+    questionId: qId,
+    materiaId: mapeamento.materiaId,
+    materiaSigla: mapeamento.materiaSigla,
+    aulaId: mapeamento.aulaId,
+    aulaTitulo: mapeamento.aulaTitulo,
+    topicoId: mapeamento.topicoId,
+    topicoTitulo: mapeamento.topicoTitulo,
+    banca: banca || 'Desconhecida',
+    resultado: isAcerto ? 'ACERTO' : 'ERRO',
+    isAcerto,
+    materiaRaw: rawMat,
+    topicosRaw: rawTopicos,
+    idempotencyKey,
+    timestamp: nowMs
+  };
+  broadcastLiveSync(syncEvent, targetUserId);
+
+  console.log(`[QConcursos Live Collector] Sucesso: ${qId} -> ${mapeamento.materiaSigla} (${mapeamento.aulaId}) [${isAcerto ? 'ACERTO' : 'ERRO'}]`);
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      duplicate: false,
+      alreadyProcessed: false,
+      mappedTo: mapeamento,
+      idempotencyKey,
+      logId: logGerado.id,
+      questionId: qId
+    }
+  };
+}
+
+// Endpoint Dedicado da Extensão Chrome Manifest V3
+app.post("/api/qconcursos/ingest", async (req, res) => {
+  try {
+    const result = await processarIngestaoQConcursos(req.body);
+    return res.status(result.status).json(result.body);
+  } catch (err: any) {
+    console.error("Erro em /api/qconcursos/ingest:", err);
+    return res.status(500).json({ success: false, error: err.message || "Erro interno" });
+  }
+});
+
+// Endpoint legado para compatibilidade total
 app.post("/api/questoes", async (req, res) => {
   try {
-    const {
-      questaoId,
-      disciplinaQC,
-      assuntoQC,
-      banca,
-      ano,
-      formato,
-      resultado,
-      mapeamento,
-      url,
-      timestamp,
-      userId = "default"
-    } = req.body || {};
-
-    const qId = questaoId || req.body?.qconcursos_id || req.body?.id;
-    if (!qId || !resultado) {
-      return res.status(400).json({ success: false, error: "Dados incompletos da questão" });
-    }
-
-    const dedupKey = `${qId}_${resultado}`;
-    if (isQuestaoDuplicada(dedupKey)) {
-      console.log(`[Extensão QConcursos] Questão duplicada detectada (ignorado F5): ${dedupKey}`);
-      return res.json({
-        success: true,
-        duplicada: true,
-        mensagem: "Questão já processada recentemente (ignorado F5)",
-        questaoId: qId,
-        resultado,
-        mapeamento
-      });
-    }
-
-    console.log(`[Extensão QConcursos] Questão recebida: ${qId} | ${disciplinaQC} -> ${mapeamento?.materiaSigla} (${mapeamento?.aulaTitulo}) | Resultado: ${resultado}`);
-
-    // 1. Tentar salvar no Supabase (se configurado)
-    let salvoNoSupabase = false;
-    if (supabaseUrl && supabaseAnonKey) {
-      try {
-        const validUserId = typeof userId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId) ? userId : null;
-        const { error: insertError } = await supabase
-          .from('questoes_resolvidas')
-          .insert({
-            user_id: validUserId,
-            qconcursos_id: qId,
-            materia_nome: disciplinaQC || 'Desconhecida',
-            assunto_nome: assuntoQC,
-            banca: banca || 'Desconhecida',
-            estilo: formato,
-            resultado: resultado,
-            materia_id: mapeamento?.materiaId || null,
-            aula_id: mapeamento?.aulaId || null,
-            created_at: timestamp || new Date().toISOString()
-          });
-
-        if (!insertError) {
-          salvoNoSupabase = true;
-        } else {
-          console.warn("[Extensão QConcursos] Tabela questoes_resolvidas não disponível ou erro RLS:", insertError.message);
-        }
-      } catch (sbErr: any) {
-        console.warn("[Extensão QConcursos] Falha ao gravar no Supabase:", sbErr.message);
-      }
-    }
-
-    // 2. Ingestão no Fluxo Central (ACH-26 & ACH-27):
-    // Se houver identificação de matéria e aula, atualizar o estado do usuário ativo em latestLiveSyncState
-    const targetUserId = String(userId || "default");
-    const existing = getExistingLiveState(targetUserId);
-
-    let updatedLiveSync = false;
-    let aulaAtualizada: any = null;
-    let logGerado: any = null;
-
-    const temAulaValida = Boolean(mapeamento?.aulaId) ||
-      (mapeamento?.aulaNumero !== undefined && mapeamento?.aulaNumero !== null && !isNaN(Number(mapeamento?.aulaNumero)));
-
-    const temIdentificacao = Boolean(
-      mapeamento &&
-      mapeamento.confianca !== 'nao_identificado' &&
-      mapeamento.confianca !== 'baixa' &&
-      mapeamento.materiaId &&
-      temAulaValida
-    );
-
-    if (temIdentificacao) {
-      const isAcerto = resultado === 'acerto';
-      const canonicalMateriaId = MATERIAS_ALIASES[mapeamento.materiaId] || mapeamento.materiaId;
-
-      // Carimbo de data no fuso oficial de Brasília (ACH-27)
-      const agora = new Date();
-      const dataBrasilia = agora.toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }).replace(" ", "T") + "-03:00";
-
-      // Isolamento dos 3 Pilares: questões do QConcursos NÃO alteram as aulas do edital do Estratégia
-      logGerado = {
-        id: `qc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        data: dataBrasilia,
-        materiaId: canonicalMateriaId,
-        aulaId: mapeamento.aulaTitulo || mapeamento.aulaId || 'QConcursos',
-        duracaoMinutos: 2,
-        questoesResolvidas: 1,
-        questoesAcertadas: isAcerto ? 1 : 0,
-        questoesErradas: isAcerto ? 0 : 1,
-        tipo: 'Questões',
-        origem: 'qconcursos',
-        comentarios: `QConcursos ${qId}: [${banca || 'Banca'}] ${assuntoQC || ''}`.trim()
-      };
-
-      const existingHist = Array.isArray(existing?.historico) ? existing.historico : [];
-      const novoHistorico = [...existingHist, logGerado];
-
-      liveSyncRevision++;
-      const nowMs = Date.now();
-      const updatedPacket = {
-        ...(existing || {}),
-        type: "live_sync_update",
-        revision: liveSyncRevision,
-        serverNowMs: nowMs,
-        scope: "full",
-        isExplicitUserAction: true,
-        userId: targetUserId !== "default" ? targetUserId : existing?.userId || "default",
-        senderDeviceId: "qconcursos_extension",
-        updatedAtMs: nowMs,
-        historico: novoHistorico
-      };
-
-      latestLiveSyncState.set(targetUserId, updatedPacket);
-      latestLiveSyncState.set("default", updatedPacket);
-      if (existing?.userId && existing.userId !== "default") {
-        latestLiveSyncState.set(existing.userId, updatedPacket);
-      }
-
-      // Disparar broadcast via SSE para atualizar a interface do usuário em tempo real
-      broadcastLiveSync(updatedPacket, targetUserId);
-      updatedLiveSync = true;
-    }
-
-    if (!logGerado) {
-      // Fallback robusto: grava o log na matéria identificada mesmo sem aula específica cadastrada
-      const rawMateria = String(mapeamento?.materiaId || disciplinaQC || "geral").toLowerCase();
-      const canonicalMateriaId = MATERIAS_ALIASES[rawMateria] || MATERIAS_ALIASES[mapeamento?.materiaId] || "geral";
-      const isAcerto = resultado === 'acerto';
-      const agora = new Date();
-      const dataBrasilia = agora.toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }).replace(" ", "T") + "-03:00";
-
-      logGerado = {
-        id: `qc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        data: dataBrasilia,
-        materiaId: canonicalMateriaId,
-        aulaId: 'QConcursos Geral',
-        duracaoMinutos: 2,
-        questoesResolvidas: 1,
-        questoesAcertadas: isAcerto ? 1 : 0,
-        questoesErradas: isAcerto ? 0 : 1,
-        tipo: 'Questões',
-        comentarios: `QConcursos ${qId}: ${disciplinaQC || ''} - ${assuntoQC || ''}`.trim()
-      };
-
-      const existingHist = Array.isArray(existing?.historico) ? existing.historico : [];
-      const novoHistorico = [...existingHist, logGerado];
-      liveSyncRevision++;
-      const nowMs = Date.now();
-      const updatedPacket = {
-        ...(existing || {}),
-        type: "live_sync_update",
-        revision: liveSyncRevision,
-        serverNowMs: nowMs,
-        scope: "full",
-        isExplicitUserAction: true,
-        userId: targetUserId !== "default" ? targetUserId : existing?.userId || "default",
-        senderDeviceId: "qconcursos_extension",
-        updatedAtMs: nowMs,
-        historico: novoHistorico
-      };
-      latestLiveSyncState.set(targetUserId, updatedPacket);
-      latestLiveSyncState.set("default", updatedPacket);
-      broadcastLiveSync(updatedPacket, targetUserId);
-      updatedLiveSync = true;
-    }
-
-    return res.json({
-      success: true,
-      mensagem: "Questão processada com sucesso!",
-      questaoId: qId,
-      resultado,
-      mapeamento,
-      salvoNoSupabase,
-      updatedLiveSync,
-      aulaAtualizada: aulaAtualizada ? { id: aulaAtualizada.id, questoesResolvidas: aulaAtualizada.questoesResolvidas, questoesAcertadas: aulaAtualizada.questoesAcertadas, questoesErradas: aulaAtualizada.questoesErradas } : null,
-      logGerado: logGerado ? { id: logGerado.id, tipo: logGerado.tipo } : null
-    });
+    const result = await processarIngestaoQConcursos(req.body);
+    return res.status(result.status).json(result.body);
   } catch (err: any) {
-    console.error("Erro ao registrar questão da extensão:", err);
-    res.status(500).json({ success: false, error: err.message || "Erro interno ao processar questão" });
+    console.error("Erro em /api/questoes:", err);
+    return res.status(500).json({ success: false, error: err.message || "Erro interno" });
   }
 });
 
@@ -2158,33 +2190,69 @@ app.post("/api/superflash/sync", async (req, res) => {
 
     console.log(`[SuperFlash Sync] Recebido de ${deviceId}: ${Array.isArray(inventory) ? inventory.length : 0} matérias no inventário, ${Array.isArray(sessions) ? sessions.length : 0} sessões de estudo.`);
 
-    // 1. Atualizar e mesclar inventário de flashcards em configuracoes.flashcards_inventory e em disco
-    const diskInventory = carregarSuperflashInventory();
+    // 1. Mobile SSOT: Construir inventário limpo diretamente do payload recebido do celular
     const prevConf = existing?.configuracoes ? { ...existing.configuracoes } : {};
-    const prevInventory = prevConf.flashcards_inventory || {};
-    const mergedInventory = { ...diskInventory, ...prevInventory };
+    const cleanInventory: Record<string, any> = {};
+
+    // Adiciona metadados globais se enviados pelo SuperFlash Android
+    const globalTotals = req.body?.globalTotals;
+    if (globalTotals && typeof globalTotals === "object") {
+      cleanInventory["_meta"] = {
+        deviceId,
+        source,
+        appVersion: req.body?.appVersion || "1.5.9",
+        updatedAt: nowMs,
+        ...globalTotals
+      };
+    }
+
+    // Inicializa todas as 17 matérias canônicas do edital TCU com 0 por padrão
+    MATERIAS_PADRAO.forEach(m => {
+      const canId = MATERIAS_ALIASES[m.id] || m.id;
+      cleanInventory[canId] = {
+        materiaId: canId,
+        materiaNome: m.nome,
+        sigla: m.sigla,
+        totalCards: 0,
+        totalTopicosL2: 1,
+        totalSubtopicosL3: 0,
+        cardsDominados: 0,
+        estabilidadeMediaDias: 0,
+        dificuldadeMedia: 0,
+        topicosL3: [],
+        updatedAt: nowMs
+      };
+    });
 
     if (Array.isArray(inventory) && inventory.length > 0) {
+      console.log(`[SuperFlash Sync RAW] Recebido de ${deviceId}: ${JSON.stringify(inventory.map((i: any) => ({ id: i.materiaId, nome: i.materiaNome, cards: i.totalCards, topicos: i.totalSubtopicosL3 })))}`);
       inventory.forEach((item: any) => {
         if (item && item.materiaId) {
           const rawId = String(item.materiaId).toLowerCase();
           const canonicalId = MATERIAS_ALIASES[rawId] || MATERIAS_ALIASES[item.materiaId] || item.materiaId;
-          mergedInventory[canonicalId] = {
+          const cardCount = (item.totalCards !== undefined && item.totalCards !== null)
+            ? Math.max(0, Number(item.totalCards))
+            : 0;
+          const topicoCount = (item.totalSubtopicosL3 !== undefined && item.totalSubtopicosL3 !== null)
+            ? Math.max(0, Number(item.totalSubtopicosL3))
+            : (Array.isArray(item.topicosL3) ? item.topicosL3.length : 0);
+
+          cleanInventory[canonicalId] = {
             materiaId: canonicalId,
-            materiaNome: item.materiaNome || item.materiaId,
-            sigla: item.sigla || "",
-            totalCards: Number(item.totalCards) || mergedInventory[canonicalId]?.totalCards || 0,
-            totalTopicosL2: Number(item.totalTopicosL2) || 1,
-            totalSubtopicosL3: Number(item.totalSubtopicosL3) || (Array.isArray(item.topicosL3) ? item.topicosL3.length : (mergedInventory[canonicalId]?.totalSubtopicosL3 || 0)),
+            materiaNome: item.materiaNome || cleanInventory[canonicalId]?.materiaNome || item.materiaId,
+            sigla: item.sigla || cleanInventory[canonicalId]?.sigla || "",
+            totalCards: cardCount,
+            totalTopicosL2: (item.totalTopicosL2 !== undefined && item.totalTopicosL2 !== null) ? Number(item.totalTopicosL2) : 1,
+            totalSubtopicosL3: topicoCount,
             cardsDominados: Number(item.cardsDominados) || 0,
             estabilidadeMediaDias: Number(item.estabilidadeMediaDias) || 0,
             dificuldadeMedia: Number(item.dificuldadeMedia) || 0,
-            topicosL3: Array.isArray(item.topicosL3) && item.topicosL3.length > 0 ? item.topicosL3 : (mergedInventory[canonicalId]?.topicosL3 || []),
+            topicosL3: Array.isArray(item.topicosL3) ? item.topicosL3 : [],
             updatedAt: nowMs
           };
         }
       });
-      salvarSuperflashInventory(mergedInventory);
+      salvarSuperflashInventory(cleanInventory);
     }
 
     // 2. Processar e desduplicar sessões de estudo
@@ -2219,6 +2287,8 @@ app.post("/api/superflash/sync", async (req, res) => {
           questoesAcertadas: qAcertadas,
           questoesErradas: qErradas,
           tipo: 'Flashcards',
+          origem: 'superflash',
+          source: 'superflash_tcu_android',
           comentarios: sess.comentarios || `SuperFlash TCU FSRS-5: ${qResolvidas} cards revisados (${qAcertadas} acertos)`,
           updatedAt: new Date().toISOString()
         };
@@ -2254,10 +2324,11 @@ app.post("/api/superflash/sync", async (req, res) => {
 
     // 4. Atualizar o estado autoritativo em memória (latestLiveSyncState)
     liveSyncRevision++;
+    const finalInventory = Object.keys(cleanInventory).length > 0 ? cleanInventory : carregarSuperflashInventory();
     const updatedConf = {
       ...prevConf,
       sender_device_id: deviceId,
-      flashcards_inventory: mergedInventory,
+      flashcards_inventory: finalInventory,
       flashcards_last_sync_ms: nowMs
     };
 
@@ -2292,7 +2363,7 @@ app.post("/api/superflash/sync", async (req, res) => {
       message: "Sincronização SuperFlash TCU concluída com sucesso",
       novasSessoesCount,
       totalSessoesHistorico: existingHistorico.filter((h: any) => h.tipo === 'Flashcards').length,
-      inventoryMateriasCount: Object.keys(mergedInventory).length,
+      inventoryMateriasCount: Object.keys(finalInventory).filter(k => k !== '_meta').length,
       serverNowMs: nowMs
     });
   } catch (err: any) {
@@ -2304,32 +2375,67 @@ app.post("/api/superflash/sync", async (req, res) => {
   }
 });
 
-// Endpoint para resetar exclusivamente as sessões de teste do SuperFlash
+// Endpoint para resetar exclusivamente as sessões de teste do SuperFlash e métricas de telemetria
 app.post("/api/superflash/reset-sessions", limiter, async (req, res) => {
   try {
     const { userId = "default" } = req.body || {};
     const targetUserId = String(userId || "default");
     const existing = getExistingLiveState(targetUserId);
 
-    if (existing && Array.isArray(existing.historico)) {
-      const filtered = existing.historico.filter((h: any) => h.tipo !== 'Flashcards');
-      liveSyncRevision++;
-      const nowMs = Date.now();
-      const updatedPacket = {
-        ...existing,
-        type: "live_sync_update",
-        revision: liveSyncRevision,
-        serverNowMs: nowMs,
-        scope: "full",
-        isExplicitUserAction: true,
-        updatedAtMs: nowMs,
-        historico: filtered
+    // 1. Zera contadores de telemetria e retenção no inventário de flashcards físico em disco
+    const currentInv = carregarSuperflashInventory();
+    const zeroedInventory: Record<string, any> = {};
+    for (const [k, v] of Object.entries(currentInv)) {
+      const item: any = v;
+      zeroedInventory[k] = {
+        ...item,
+        cardsDominados: 0,
+        estabilidadeMediaDias: 0,
+        dificuldadeMedia: 0,
+        topicosL3: Array.isArray(item?.topicosL3) ? item.topicosL3.map((top: any) => ({
+          ...top,
+          cardsDominados: 0,
+          estabilidadeMediaDias: 0,
+          dificuldadeMedia: 0,
+          cardsRevisados: 0,
+          retentionRate: 0,
+          dueCards: 0
+        })) : []
       };
-      latestLiveSyncState.set(targetUserId, updatedPacket);
-      latestLiveSyncState.set("default", updatedPacket);
-      broadcastLiveSync(updatedPacket, targetUserId);
+    }
+    salvarSuperflashInventory(zeroedInventory);
+    console.log("[SuperFlash Reset] Inventário físico de flashcards resetado para zero em disco.");
+
+    // 2. Filtra e remove sessões de flashcards do histórico sincronizado
+    let filteredHistorico: any[] = [];
+    if (existing && Array.isArray(existing.historico)) {
+      filteredHistorico = existing.historico.filter((h: any) => 
+        h.tipo !== 'Flashcards' && !String(h.id || '').startsWith('superflash_')
+      );
     }
 
+    liveSyncRevision++;
+    const nowMs = Date.now();
+    const prevConf = existing?.configuracoes ? { ...existing.configuracoes } : {};
+    const updatedPacket = {
+      ...(existing || {}),
+      type: "live_sync_update",
+      revision: liveSyncRevision,
+      serverNowMs: nowMs,
+      scope: "full",
+      isExplicitUserAction: true,
+      updatedAtMs: nowMs,
+      historico: filteredHistorico,
+      configuracoes: {
+        ...prevConf,
+        flashcards_inventory: zeroedInventory
+      }
+    };
+    latestLiveSyncState.set(targetUserId, updatedPacket);
+    latestLiveSyncState.set("default", updatedPacket);
+    broadcastLiveSync(updatedPacket, targetUserId);
+
+    // 3. Exclui logs de flashcards do Supabase se configurado
     if (supabaseUrl && supabaseAnonKey) {
       try {
         const validUserId = typeof userId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId) ? userId : null;
@@ -2343,7 +2449,7 @@ app.post("/api/superflash/reset-sessions", limiter, async (req, res) => {
 
     return res.json({
       success: true,
-      message: "Sessões de flashcards resetadas com sucesso no servidor."
+      message: "Sessões e métricas de flashcards resetadas com sucesso no servidor e em disco."
     });
   } catch (e: any) {
     return res.status(500).json({ success: false, error: e.message });
@@ -2357,28 +2463,222 @@ app.get("/api/qconcursos/stats", async (req, res) => {
     const existing = getExistingLiveState(userId);
     const historico = Array.isArray(existing?.historico) ? existing.historico : [];
 
-    // Filtra logs de questões oriundas do QConcursos
-    const qcLogs = historico.filter((h: any) => 
-      h.tipo === 'Questões' && (
-        String(h.id).startsWith('qc_') || 
-        String(h.comentarios || '').toLowerCase().includes('qconcursos')
-      )
-    );
+    // Filtra logs de questões oriundas do QConcursos com helper compartilhado (inclui origem === 'qconcursos' e anti-fantasma)
+    const qcLogs = filtrarLogsQConcursosValidados(historico);
 
     const totalQuestoes = qcLogs.reduce((acc: number, l: any) => acc + (Number(l.questoesResolvidas) || 1), 0);
     const totalAcertos = qcLogs.reduce((acc: number, l: any) => acc + (Number(l.questoesAcertadas) || 0), 0);
     const totalErros = qcLogs.reduce((acc: number, l: any) => acc + (Number(l.questoesErradas) || 0), 0);
+    const tempoTotalMin = qcLogs.reduce((acc: number, l: any) => acc + (Number(l.duracaoMinutos) || 0), 0);
     const taxaAcerto = totalQuestoes > 0 ? Math.round((totalAcertos / totalQuestoes) * 100) : 0;
 
-    // Agrupamento por matéria
-    const porMateria: Record<string, { total: number; acertos: number; erros: number }> = {};
+    // Agrupamento por matéria com metadados canônicos para paridade com /estatisticas e Popup da extensão
+    const listaMateriasRef = Array.isArray(existing?.materias) && existing.materias.length > 0 ? existing.materias : MATERIAS_PADRAO;
+    const hojeBrasilia = getHojeBrasiliaStr();
+
+    const agruparPorMateria = (logsList: any[]) => {
+      const grouped: Record<string, { materiaId: string; materiaSigla: string; materiaNome: string; total: number; acertos: number; erros: number; taxa: number; bancas: string[] }> = {};
+      const bancasMap: Record<string, Set<string>> = {};
+      logsList.forEach((l: any) => {
+        const mat = l.materiaId || "geral";
+        const matObj = listaMateriasRef.find((m: any) => m.id === mat);
+        const isOutras = mat === 'outras_disciplinas' || mat === 'geral';
+        const materiaSigla = matObj?.sigla || (isOutras ? 'EXT' : mat.toUpperCase().slice(0, 4));
+        const materiaNome = matObj?.nome || l.disciplinaQC || (isOutras ? 'Outras Disciplinas (Fora do Edital TCU)' : mat);
+
+        if (!grouped[mat]) {
+          grouped[mat] = { materiaId: mat, materiaSigla, materiaNome, total: 0, acertos: 0, erros: 0, taxa: 0, bancas: [] };
+          bancasMap[mat] = new Set();
+        }
+        grouped[mat].total += (Number(l.questoesResolvidas) || 1);
+        grouped[mat].acertos += (Number(l.questoesAcertadas) || 0);
+        grouped[mat].erros += (Number(l.questoesErradas) || 0);
+        if (l.banca && l.banca !== 'Desconhecida' && l.banca !== 'Banca') {
+          bancasMap[mat].add(l.banca);
+        }
+      });
+      Object.keys(grouped).forEach(mat => {
+        const m = grouped[mat];
+        m.bancas = Array.from(bancasMap[mat]);
+        m.taxa = m.total > 0 ? Math.round((m.acertos / m.total) * 100) : 0;
+      });
+      return grouped;
+    };
+
+    const porMateria = agruparPorMateria(qcLogs);
+    const qcLogsHoje = qcLogs.filter((l: any) => formatarDataBrasilia(l.data) === hojeBrasilia);
+    const totalQuestoesHoje = qcLogsHoje.reduce((acc: number, l: any) => acc + (Number(l.questoesResolvidas) || 1), 0);
+    const totalAcertosHoje = qcLogsHoje.reduce((acc: number, l: any) => acc + (Number(l.questoesAcertadas) || 0), 0);
+    const totalErrosHoje = qcLogsHoje.reduce((acc: number, l: any) => acc + (Number(l.questoesErradas) || 0), 0);
+    const tempoHojeMin = qcLogsHoje.reduce((acc: number, l: any) => acc + (Number(l.duracaoMinutos) || 0), 0);
+    const taxaAcertoHoje = totalQuestoesHoje > 0 ? Math.round((totalAcertosHoje / totalQuestoesHoje) * 100) : 0;
+    const porMateriaHoje = agruparPorMateria(qcLogsHoje);
+
+    // Detalhamento completo por matéria (Hoje / Semana 7d / Mês 30d / Progressão / Estatísticas)
+    const deslocarDataBrasilia = (diasAtras: number) => {
+      const ref = new Date(Date.now() - diasAtras * 86400000);
+      return ref.toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+    };
+    const semanaInicioBrt = deslocarDataBrasilia(6);
+    const mesInicioBrt = deslocarDataBrasilia(29);
+
+    const detalhesPorMateria: Record<string, any> = {};
+    const logsPorMatId: Record<string, any[]> = {};
     qcLogs.forEach((l: any) => {
       const mat = l.materiaId || "geral";
-      if (!porMateria[mat]) porMateria[mat] = { total: 0, acertos: 0, erros: 0 };
-      porMateria[mat].total += (Number(l.questoesResolvidas) || 1);
-      porMateria[mat].acertos += (Number(l.questoesAcertadas) || 0);
-      porMateria[mat].erros += (Number(l.questoesErradas) || 0);
+      if (!logsPorMatId[mat]) logsPorMatId[mat] = [];
+      logsPorMatId[mat].push(l);
     });
+
+    Object.entries(logsPorMatId).forEach(([mat, logsMat]) => {
+      const matObj = listaMateriasRef.find((m: any) => m.id === mat);
+      const isOutras = mat === 'outras_disciplinas' || mat === 'geral';
+      const materiaSigla = matObj?.sigla || (isOutras ? 'EXT' : mat.toUpperCase().slice(0, 4));
+      const materiaNome = matObj?.nome || logsMat[0]?.disciplinaQC || (isOutras ? 'Outras Disciplinas (Fora do Edital TCU)' : mat);
+
+      const calcPeriodo = (subset: any[]) => {
+        const total = subset.reduce((acc, x) => acc + (Number(x.questoesResolvidas) || 1), 0);
+        const acertos = subset.reduce((acc, x) => acc + (Number(x.questoesAcertadas) || 0), 0);
+        const erros = subset.reduce((acc, x) => acc + (Number(x.questoesErradas) || 0), 0);
+        const taxa = total > 0 ? Math.round((acertos / total) * 100) : 0;
+        return { total, acertos, erros, taxa };
+      };
+
+      const logsOrdenadosDesc = [...logsMat].sort((a, b) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime());
+      const logsHojeMat = logsMat.filter(l => formatarDataBrasilia(l.data) === hojeBrasilia);
+      const logsSemanaMat = logsMat.filter(l => {
+        const d = formatarDataBrasilia(l.data);
+        return d >= semanaInicioBrt && d <= hojeBrasilia;
+      });
+      const logsMesMat = logsMat.filter(l => {
+        const d = formatarDataBrasilia(l.data);
+        return d >= mesInicioBrt && d <= hojeBrasilia;
+      });
+
+      const totalGeralMat = calcPeriodo(logsMat);
+      const tempoMinMat = logsMat.reduce((acc, x) => acc + (Number(x.duracaoMinutos) || 0), 0);
+      const tempoMedioSeg = totalGeralMat.total > 0 ? Math.round((tempoMinMat * 60) / totalGeralMat.total) : 0;
+
+      const bancasMapMat: Record<string, { banca: string; total: number; acertos: number; erros: number }> = {};
+      const topicosMapMat: Record<string, { topico: string; total: number; acertos: number; erros: number }> = {};
+      const diasMapMat: Record<string, { data: string; total: number; acertos: number; erros: number }> = {};
+
+      logsMat.forEach(l => {
+        const q = Number(l.questoesResolvidas) || 1;
+        const a = Number(l.questoesAcertadas) || 0;
+        const e = Number(l.questoesErradas) || 0;
+        const bancaNome = l.banca && l.banca !== 'Desconhecida' && l.banca !== 'Banca' ? String(l.banca) : 'Outras';
+        if (!bancasMapMat[bancaNome]) bancasMapMat[bancaNome] = { banca: bancaNome, total: 0, acertos: 0, erros: 0 };
+        bancasMapMat[bancaNome].total += q;
+        bancasMapMat[bancaNome].acertos += a;
+        bancasMapMat[bancaNome].erros += e;
+
+        const topicoNome = String(l.assuntoQC || (Array.isArray(l.topicosQC) && l.topicosQC[0]) || 'Geral').trim();
+        if (!topicosMapMat[topicoNome]) topicosMapMat[topicoNome] = { topico: topicoNome, total: 0, acertos: 0, erros: 0 };
+        topicosMapMat[topicoNome].total += q;
+        topicosMapMat[topicoNome].acertos += a;
+        topicosMapMat[topicoNome].erros += e;
+
+        const dBrt = formatarDataBrasilia(l.data);
+        if (dBrt) {
+          if (!diasMapMat[dBrt]) diasMapMat[dBrt] = { data: dBrt, total: 0, acertos: 0, erros: 0 };
+          diasMapMat[dBrt].total += q;
+          diasMapMat[dBrt].acertos += a;
+          diasMapMat[dBrt].erros += e;
+        }
+      });
+
+      const bancasStats = Object.values(bancasMapMat)
+        .map(b => ({ ...b, taxa: b.total > 0 ? Math.round((b.acertos / b.total) * 100) : 0 }))
+        .sort((a, b) => b.total - a.total)
+        .slice(0, 6);
+
+      const topicosStats = Object.values(topicosMapMat)
+        .map(t => ({ ...t, taxa: t.total > 0 ? Math.round((t.acertos / t.total) * 100) : 0 }))
+        .sort((a, b) => b.total - a.total)
+        .slice(0, 6);
+
+      const evolucaoDiaria = Object.values(diasMapMat)
+        .sort((a, b) => a.data.localeCompare(b.data))
+        .slice(-7)
+        .map(d => ({
+          ...d,
+          label: d.data.slice(5).split('-').reverse().join('/'),
+          taxa: d.total > 0 ? Math.round((d.acertos / d.total) * 100) : 0
+        }));
+
+      const ultimas15Crono = logsOrdenadosDesc.slice(0, 15).reverse();
+      const sequenciaRecente = ultimas15Crono.map(l => (Number(l.questoesAcertadas || 0) > 0 ? 'A' : 'E'));
+      let tendenciaPct: number | null = null;
+      if (ultimas15Crono.length >= 4) {
+        const meio = Math.floor(ultimas15Crono.length / 2);
+        const metadeAnt = calcPeriodo(ultimas15Crono.slice(0, meio));
+        const metadeRec = calcPeriodo(ultimas15Crono.slice(meio));
+        tendenciaPct = metadeRec.taxa - metadeAnt.taxa;
+      }
+
+      const ultimasQuestoes = logsOrdenadosDesc.slice(0, 15).map(l => {
+        const matchQ = String(l.comentarios || '').match(/\b(Q\d+)\b/i);
+        const questaoId = l.qconcursos_id || l.questionId || (matchQ ? matchQ[1].toUpperCase() : String(l.id || 'Q'));
+        return {
+          questaoId,
+          resultado: Number(l.questoesAcertadas || 0) > 0 ? 'ACERTO' : 'ERRO',
+          banca: l.banca || '',
+          ano: l.ano || '',
+          topico: l.assuntoQC || (Array.isArray(l.topicosQC) ? l.topicosQC.join(' > ') : ''),
+          data: l.data,
+          dataBrasilia: formatarDataBrasilia(l.data)
+        };
+      });
+
+      detalhesPorMateria[mat] = {
+        materiaId: mat,
+        materiaSigla,
+        materiaNome,
+        total: totalGeralMat,
+        hoje: calcPeriodo(logsHojeMat),
+        semana: calcPeriodo(logsSemanaMat),
+        mes: calcPeriodo(logsMesMat),
+        tempoTotalMin: Number(tempoMinMat.toFixed(1)),
+        tempoMedioSegundos: tempoMedioSeg,
+        bancasStats,
+        topicosStats,
+        evolucaoDiaria,
+        sequenciaRecente,
+        tendenciaPct,
+        ultimasQuestoes
+      };
+    });
+
+    const recentes = [...qcLogs]
+      .sort((a: any, b: any) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime())
+      .slice(0, 100)
+      .map((l: any) => {
+        const matObj = listaMateriasRef.find((m: any) => m.id === l.materiaId);
+        const aulaObj = matObj?.aulas?.find((a: any) => a.id === l.aulaId);
+        const topicoObj = aulaObj?.topicos?.find((t: any) => t.id === l.topicoId);
+        const matchQ = String(l.comentarios || '').match(/\b(Q\d+)\b/i);
+        const questaoId = l.qconcursos_id || l.questionId || (matchQ ? matchQ[1].toUpperCase() : String(l.id || 'Q'));
+        const acertou = Number(l.questoesAcertadas || 0) > 0;
+        const topicosArr = Array.isArray(l.topicosQC) && l.topicosQC.length > 0
+          ? l.topicosQC
+          : (Array.isArray(l.topicosLista) && l.topicosLista.length > 0 ? l.topicosLista : []);
+        const topicoResolvido = l.assuntoQC || topicosArr.join(' > ') || topicoObj?.titulo || '';
+        return {
+          ...l,
+          questaoId,
+          questionId: questaoId,
+          resultado: acertou ? 'ACERTO' : 'ERRO',
+          materiaSigla: matObj?.sigla || (l.materiaId === 'outras_disciplinas' ? 'EXT' : 'TCU'),
+          materiaNome: matObj?.nome || l.disciplinaQC || 'Outras Disciplinas',
+          aulaTitulo: aulaObj?.titulo || topicoResolvido || l.aulaId || '',
+          topico: topicoResolvido,
+          assuntoQC: topicoResolvido || undefined,
+          dataBrasilia: formatarDataBrasilia(l.data),
+          sincronizado: true,
+          canal: 'tcu.local'
+        };
+      });
 
     return res.json({
       success: true,
@@ -2386,12 +2686,129 @@ app.get("/api/qconcursos/stats", async (req, res) => {
       totalAcertos,
       totalErros,
       taxaAcerto,
+      tempoHoras: parseFloat((tempoTotalMin / 60).toFixed(2)),
       totalLogs: qcLogs.length,
       porMateria,
-      recentes: qcLogs.slice(-100).reverse()
+      detalhesPorMateria,
+      hoje: {
+        data: hojeBrasilia,
+        totalQuestoes: totalQuestoesHoje,
+        totalAcertos: totalAcertosHoje,
+        totalErros: totalErrosHoje,
+        taxaAcerto: taxaAcertoHoje,
+        tempoHoras: parseFloat((tempoHojeMin / 60).toFixed(2)),
+        porMateria: porMateriaHoje
+      },
+      recentes
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Endpoint cirúrgico para purgar logs indevidos de questões (Rollback de falso-positivo)
+app.post("/api/qconcursos/purge-ghost-logs", async (req, res) => {
+  try {
+    const { userId = "default", confirm = true, todayOnly = false, allQc = false } = req.body || {};
+    if (!confirm) {
+      return res.status(400).json({ success: false, error: "Confirmação necessária para purga." });
+    }
+
+    const targetUserId = String(userId || "default");
+    const existing = getExistingLiveState(targetUserId);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "Estado do usuário não encontrado." });
+    }
+
+    const historico = Array.isArray(existing.historico) ? existing.historico : [];
+    const hojeBrasilia = getHojeBrasiliaStr();
+
+    // Identifica logs de questões originados da extensão QConcursos para purga cirúrgica
+    const ghostLogs = historico.filter((h: any) => {
+      const isQConcursos = h && h.tipo === 'Questões' && isLogQConcursos(h);
+      if (!isQConcursos) return false;
+      if (todayOnly && formatarDataBrasilia(h.data) !== hojeBrasilia) return false;
+      if (allQc) return true;
+      return isGhostQConcursosLog(h, targetUserId);
+    });
+
+    if (ghostLogs.length === 0) {
+      return res.json({ success: true, purgedCount: 0, purgedIds: [], message: "Nenhum log fantasma encontrado para purga." });
+    }
+
+    // Filtra o histórico removendo os logs fantasmas e registra tombstones persistentes
+    const ghostIdSet = new Set<string>(ghostLogs.map((l: any) => String(l.id)));
+    if (!deletedLogIdsByUser.has(targetUserId)) {
+      deletedLogIdsByUser.set(targetUserId, new Set());
+    }
+    if (!deletedLogIdsByUser.has("default")) {
+      deletedLogIdsByUser.set("default", new Set());
+    }
+    const userTombstones = deletedLogIdsByUser.get(targetUserId)!;
+    const defaultTombstones = deletedLogIdsByUser.get("default")!;
+    ghostIdSet.forEach((id) => {
+      userTombstones.add(id);
+      defaultTombstones.add(id);
+    });
+    if (existing?.userId && existing.userId !== targetUserId && existing.userId !== "default") {
+      if (!deletedLogIdsByUser.has(existing.userId)) {
+        deletedLogIdsByUser.set(existing.userId, new Set());
+      }
+      const existingUserTombstones = deletedLogIdsByUser.get(existing.userId)!;
+      ghostIdSet.forEach((id) => existingUserTombstones.add(id));
+    }
+
+    const filteredHistorico = historico.filter((h: any) => !ghostIdSet.has(String(h.id)));
+
+    liveSyncRevision++;
+    const nowMs = Date.now();
+    const updatedPacket = {
+      ...existing,
+      type: "live_sync_update",
+      revision: liveSyncRevision,
+      serverNowMs: nowMs,
+      scope: "full",
+      isExplicitUserAction: true,
+      updatedAtMs: nowMs,
+      materias: existing.materias,
+      historico: filteredHistorico
+    };
+
+    latestLiveSyncState.set(targetUserId, updatedPacket);
+    latestLiveSyncState.set("default", updatedPacket);
+    if (existing?.userId && existing.userId !== targetUserId) {
+      latestLiveSyncState.set(existing.userId, updatedPacket);
+    }
+    scheduleSaveLiveSyncSnapshot();
+
+    // Broadcast SSE em tempo real para sincronizar Desktop e Mobile
+    broadcastLiveSync(updatedPacket, targetUserId);
+
+    // Remove do Supabase se configurado
+    if (supabaseUrl && supabaseAnonKey) {
+      try {
+        const idsArr = Array.from(ghostIdSet);
+        for (let i = 0; i < idsArr.length; i += 100) {
+          const batch = idsArr.slice(i, i + 100);
+          await supabase.from('historico_logs').delete().in('id', batch);
+        }
+      } catch (err: any) {
+        console.warn("[QConcursos Purge] Aviso ao remover do Supabase:", err.message);
+      }
+    }
+
+    console.log(`[QConcursos Purge] ✅ ${ghostLogs.length} logs fantasmas purgados com sucesso para userId=${targetUserId}.`);
+
+    return res.json({
+      success: true,
+      purgedCount: ghostLogs.length,
+      purgedIds: Array.from(ghostIdSet),
+      affectedMaterias: Array.from(new Set(ghostLogs.map((l: any) => l.materiaId || 'geral'))),
+      message: `${ghostLogs.length} logs indevidos foram expurgados com sucesso.`
+    });
+  } catch (err: any) {
+    console.error("[QConcursos Purge] Erro ao purgar logs fantasmas:", err);
+    return res.status(500).json({ success: false, error: err.message || "Erro interno ao purgar logs" });
   }
 });
 

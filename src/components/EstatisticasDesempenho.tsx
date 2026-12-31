@@ -2,7 +2,9 @@ import React, { useState, useMemo, useEffect, Fragment } from 'react';
 import { Materia, Aula, LogSessao, StatusAula, Simulado, RedacaoCorrigida } from '../types';
 import { calcularMetricasConsolidadas } from '../utils/metricasConsolidadas';
 import { getHojeBrasiliaStr } from '../utils/dateUtils';
-import { casarMateriaLog } from '../utils/historicoMerger';
+import { casarMateriaLog, reconciliarAulasComHistoricoAtivo, KNOWN_GHOST_LOG_IDS, filtrarLogsQConcursosValidados, isGhostQConcursosLog, isLogQConcursos, isLogTcuLocal } from '../utils/historicoMerger';
+import { analisarQConcursosPorEdital } from '../utils/qconcursosSyllabusAnalytics';
+import { SUPERFLASH_CANONICAL_L2, getSuperFlashCanonical } from '../utils/superflashCanonical';
 import { 
   BarChart3, 
   BookOpen, 
@@ -30,7 +32,8 @@ import {
   Compass,
   Database,
   ExternalLink,
-  Trash2
+  Trash2,
+  RotateCcw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -55,6 +58,70 @@ export default function EstatisticasDesempenho({
 }: EstatisticasProps) {
   // Sub-abas ativas: questoes | aulas | flashcards | qconcursos
   const [subAba, setSubAba] = useState<'questoes' | 'aulas' | 'flashcards' | 'qconcursos'>('questoes');
+  const [qcMateriaExpandida, setQcMateriaExpandida] = useState<string | null>(null);
+  const [aba2MateriaExpandida, setAba2MateriaExpandida] = useState<string | null>(null);
+  const [purgingQc, setPurgingQc] = useState(false);
+  const [purgeFeedback, setPurgeFeedback] = useState<string | null>(null);
+
+  const handlePurgeQConcursosGhosts = async (all = false) => {
+    if (!confirm(all 
+      ? 'Deseja expurgar TODOS os registros do QConcursos da aplicação (limpeza completa)?' 
+      : 'Deseja expurgar todos os registros fantasmas e testes do QConcursos (Português falso, Psicologia/Pedagogia em CEX e seeds)?'
+    )) return;
+
+    setPurgingQc(true);
+    setPurgeFeedback(null);
+    try {
+      const res = await fetch('/api/qconcursos/purge-ghost-logs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true, allQc: all })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setPurgeFeedback(`✅ ${data.purgedCount || 0} registros expurgados com sucesso! Recarregando...`);
+        // Remove também do localStorage local e sincroniza tombstones para evitar ressuscitação client-side
+        try {
+          const removedIds: string[] = Array.isArray(data.purgedIds) ? data.purgedIds.map(String) : [];
+          const localHistStr = localStorage.getItem('superestrategico_historico');
+          if (localHistStr) {
+            const list = JSON.parse(localHistStr);
+            if (Array.isArray(list)) {
+              const cleaned = list.filter((l: any) => {
+                const isQc = l && l.tipo === 'Questões' && isLogQConcursos(l);
+                if (!isQc) return true;
+                const shouldRemove = all || isGhostQConcursosLog(l) || removedIds.includes(String(l.id || ''));
+                if (shouldRemove && l.id) removedIds.push(String(l.id));
+                return !shouldRemove;
+              });
+              localStorage.setItem('superestrategico_historico', JSON.stringify(cleaned));
+            }
+          }
+          if (removedIds.length > 0) {
+            const existingTombRaw = localStorage.getItem('superestrategico_deleted_log_ids');
+            const existingTomb = existingTombRaw ? JSON.parse(existingTombRaw) : [];
+            const mergedTomb = Array.from(new Set([...(Array.isArray(existingTomb) ? existingTomb : []), ...removedIds])).slice(-2000);
+            localStorage.setItem('superestrategico_deleted_log_ids', JSON.stringify(mergedTomb));
+          }
+          if (all) {
+            localStorage.removeItem('tcu_questoes_sincronizadas_v2_6');
+            localStorage.removeItem('tcu_questoes_sincronizadas_v2_7');
+            localStorage.removeItem('tcu_questoes_sincronizadas_v2_8');
+            localStorage.removeItem('tcu_estado_sessao_v2_6');
+            localStorage.removeItem('tcu_estado_sessao_v2_7');
+            localStorage.removeItem('tcu_estado_sessao_v2_8');
+          }
+        } catch (e) {}
+        setTimeout(() => window.location.reload(), 800);
+      } else {
+        setPurgeFeedback(`❌ Erro: ${data.error || 'Falha ao expurgar'}`);
+      }
+    } catch (err: any) {
+      setPurgeFeedback(`❌ Falha de rede: ${err.message}`);
+    } finally {
+      setPurgingQc(false);
+    }
+  };
 
   // Filtros e pesquisa
   const [busca, setBusca] = useState('');
@@ -83,11 +150,99 @@ export default function EstatisticasDesempenho({
   };
 
   // Meta de assertividade configurável pelo aluno (padrão 90% TCU, 95% para disciplinas nucleares CEX/AFO/AUD)
-  const [metaAssertividade, setMetaAssertividade] = useState<number>(90);
+  const [metaAssertividade, setMetaAssertividade] = useState<number>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_meta_assertividade') : null;
+      const parsed = saved ? parseInt(saved, 10) : 90;
+      return Number.isFinite(parsed) && parsed >= 50 && parsed <= 100 ? parsed : 90;
+    } catch {
+      return 90;
+    }
+  });
+  const [metaAssertividadeInput, setMetaAssertividadeInput] = useState<string>(() => String(metaAssertividade));
+
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('superestrategico_meta_assertividade', String(metaAssertividade));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [metaAssertividade]);
+
+  // Sincronização reativa bidirecional da meta de assertividade (cross-device / cross-component)
+  useEffect(() => {
+    const handleMetaSync = () => {
+      try {
+        const saved = localStorage.getItem('superestrategico_meta_assertividade');
+        if (saved !== null) {
+          const parsed = parseInt(saved, 10);
+          if (Number.isFinite(parsed) && parsed >= 50 && parsed <= 100) {
+            setMetaAssertividade(prev => (prev !== parsed ? parsed : prev));
+            setMetaAssertividadeInput(prev => (prev !== String(parsed) ? String(parsed) : prev));
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    };
+    window.addEventListener('superestrategico_remote_sync', handleMetaSync);
+    window.addEventListener('superestrategico_config_updated', handleMetaSync);
+    window.addEventListener('superestrategico_dashboard_config_updated', handleMetaSync);
+    return () => {
+      window.removeEventListener('superestrategico_remote_sync', handleMetaSync);
+      window.removeEventListener('superestrategico_config_updated', handleMetaSync);
+      window.removeEventListener('superestrategico_dashboard_config_updated', handleMetaSync);
+    };
+  }, []);
+
+  const handleAlterarMetaAssertividade = (rawVal: string, clampMin50 = false) => {
+    const parsed = parseInt(rawVal, 10);
+    if (!clampMin50) {
+      setMetaAssertividadeInput(rawVal);
+      if (Number.isFinite(parsed) && parsed >= 50 && parsed <= 100) {
+        setMetaAssertividade(parsed);
+        try {
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('superestrategico_meta_assertividade', String(parsed));
+            window.dispatchEvent(new Event('superestrategico_config_updated'));
+            window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
+          }
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      return;
+    }
+
+    const nextVal = Number.isFinite(parsed)
+      ? Math.min(100, Math.max(50, parsed))
+      : 90;
+    setMetaAssertividadeInput(String(nextVal));
+    if (nextVal !== metaAssertividade) {
+      setMetaAssertividade(nextVal);
+      try {
+        if (typeof window !== 'undefined') {
+          localStorage.setItem('superestrategico_meta_assertividade', String(nextVal));
+          window.dispatchEvent(new Event('superestrategico_config_updated'));
+          window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  };
 
   // Inventário reativo sincronizado em tempo real do SuperFlash TCU (Moto G54 via Hub Local)
   const [superflashInventory, setSuperflashInventory] = useState<Record<string, any>>(() => {
     try {
+      const purgeKey = 'sf_inventory_clean_v3_0';
+      if (!localStorage.getItem(purgeKey)) {
+        localStorage.removeItem('superflash_inventory');
+        localStorage.setItem(purgeKey, 'true');
+        return {};
+      }
       const stored = localStorage.getItem('superflash_inventory');
       return stored ? JSON.parse(stored) : {};
     } catch {
@@ -96,10 +251,15 @@ export default function EstatisticasDesempenho({
   });
 
   useEffect(() => {
-    const handler = () => {
+    const handler = (evt?: any) => {
       try {
-        const stored = localStorage.getItem('superflash_inventory');
-        if (stored) setSuperflashInventory(JSON.parse(stored));
+        if (evt?.detail) {
+          setSuperflashInventory(evt.detail);
+          localStorage.setItem('superflash_inventory', JSON.stringify(evt.detail));
+        } else {
+          const stored = localStorage.getItem('superflash_inventory');
+          if (stored) setSuperflashInventory(JSON.parse(stored));
+        }
       } catch {}
     };
     window.addEventListener('superflash_inventory_updated', handler);
@@ -108,8 +268,8 @@ export default function EstatisticasDesempenho({
     fetch('/api/superflash/inventory', { cache: 'no-store' })
       .then(res => res.ok ? res.json() : null)
       .then(data => {
-        if (data && data.inventory && Object.keys(data.inventory).length > 0) {
-          setSuperflashInventory(prev => ({ ...prev, ...data.inventory }));
+        if (data && data.inventory && typeof data.inventory === 'object') {
+          setSuperflashInventory(data.inventory);
           try {
             localStorage.setItem('superflash_inventory', JSON.stringify(data.inventory));
           } catch {}
@@ -141,11 +301,56 @@ export default function EstatisticasDesempenho({
       }
       if (typeof window !== 'undefined') {
         const histRaw = localStorage.getItem('superestrategico_historico');
+        let filtrado: any[] = [];
         if (histRaw) {
           try {
             const histList = JSON.parse(histRaw);
-            const filtrado = histList.filter((h: any) => h.tipo !== 'Flashcards');
+            filtrado = histList.filter((h: any) => h.tipo !== 'Flashcards' && !String(h.id || '').startsWith('superflash_'));
             localStorage.setItem('superestrategico_historico', JSON.stringify(filtrado));
+          } catch {}
+        }
+        const tcuHistRaw = localStorage.getItem('tcu_historico');
+        if (tcuHistRaw) {
+          try {
+            const tcuList = JSON.parse(tcuHistRaw);
+            const tcuCleaned = tcuList.filter((h: any) => h.tipo !== 'Flashcards' && !String(h.id || '').startsWith('superflash_'));
+            localStorage.setItem('tcu_historico', JSON.stringify(tcuCleaned));
+          } catch {}
+        }
+        const matRaw = localStorage.getItem('superestrategico_materias');
+        if (matRaw) {
+          try {
+            const mats = JSON.parse(matRaw);
+            const saneadas = reconciliarAulasComHistoricoAtivo(mats, filtrado);
+            localStorage.setItem('superestrategico_materias', JSON.stringify(saneadas));
+          } catch {}
+        }
+        // Zera contadores analíticos no inventário de flashcards preservando as definições de baralho
+        const invRaw = localStorage.getItem('superflash_inventory');
+        if (invRaw) {
+          try {
+            const invObj = JSON.parse(invRaw);
+            const zeroedInv: Record<string, any> = {};
+            for (const [k, v] of Object.entries(invObj)) {
+              const item: any = v;
+              zeroedInv[k] = {
+                ...item,
+                cardsDominados: 0,
+                estabilidadeMediaDias: 0,
+                dificuldadeMedia: 0,
+                topicosL3: Array.isArray(item?.topicosL3) ? item.topicosL3.map((top: any) => ({
+                  ...top,
+                  cardsDominados: 0,
+                  estabilidadeMediaDias: 0,
+                  dificuldadeMedia: 0,
+                  cardsRevisados: 0,
+                  retentionRate: 0,
+                  dueCards: 0
+                })) : []
+              };
+            }
+            localStorage.setItem('superflash_inventory', JSON.stringify(zeroedInv));
+            setSuperflashInventory(zeroedInv);
           } catch {}
         }
         window.dispatchEvent(new Event('superflash_inventory_updated'));
@@ -160,10 +365,10 @@ export default function EstatisticasDesempenho({
     }
   };
 
-  // Ritmo semanal de aulas para projeção sincronizado (padrão: 284 aulas/semana)
+  // Ritmo semanal de aulas para projeção sincronizado (padrão: 6 aulas/semana)
   const [ritmoAulasSemana, setRitmoAulasSemana] = useState<number>(() => {
     const salvo = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_meta_aulas_semana') : null;
-    return Math.max(1, Number(salvo) || 284);
+    return Math.max(1, Number(salvo) || 6);
   });
 
   // Estado do Modal de Registro Manual de Questões
@@ -172,9 +377,19 @@ export default function EstatisticasDesempenho({
   const [aulaModalId, setAulaModalId] = useState<string>('');
   const [qtdAcertos, setQtdAcertos] = useState<number>(0);
   const [qtdErros, setQtdErros] = useState<number>(0);
+  const [duracaoMinutosModal, setDuracaoMinutosModal] = useState<number>(0);
+  const [duracaoEditadaManualmente, setDuracaoEditadaManualmente] = useState<boolean>(false);
   const [dataResolucao, setDataResolucao] = useState<string>(() => getHojeBrasiliaStr());
   const [observacoesModal, setObservacoesModal] = useState<string>('');
   const [feedbackSucesso, setFeedbackSucesso] = useState<string>('');
+
+  // Sugestão automática de tempo (~2,5 min/questão) enquanto o usuário não editar manualmente
+  React.useEffect(() => {
+    if (!duracaoEditadaManualmente) {
+      const totalNovas = Math.max(0, Number(qtdAcertos) || 0) + Math.max(0, Number(qtdErros) || 0);
+      setDuracaoMinutosModal(Math.round(totalNovas * 2.5));
+    }
+  }, [qtdAcertos, qtdErros, duracaoEditadaManualmente]);
 
   // Aulas disponíveis para o modal de lançamento
   const aulasDisponiveisModal = useMemo(() => {
@@ -194,7 +409,7 @@ export default function EstatisticasDesempenho({
     const handleConfigUpdate = () => {
       const salvo = localStorage.getItem('superestrategico_meta_aulas_semana');
       if (salvo !== null) {
-        const parsed = Math.max(1, Number(salvo) || 284);
+        const parsed = Math.max(1, Number(salvo) || 6);
         if (parsed !== ritmoAulasSemana) {
           setRitmoAulasSemana(parsed);
         }
@@ -211,7 +426,7 @@ export default function EstatisticasDesempenho({
   }, [ritmoAulasSemana]);
 
   const handleAlterarRitmoAulas = (novoRitmo: number) => {
-    const safe = Math.max(1, Number(novoRitmo) || 284);
+    const safe = Math.max(1, Number(novoRitmo) || 6);
     setRitmoAulasSemana(safe);
     localStorage.setItem('superestrategico_meta_aulas_semana', safe.toString());
     window.dispatchEvent(new Event('superestrategico_config_updated'));
@@ -242,13 +457,33 @@ export default function EstatisticasDesempenho({
   // =========================================================================
   // 0. MÉTRICAS CONSOLIDADAS (FONTE ÚNICA DA VERDADE — PARIDADE 100% DASHBOARD)
   // =========================================================================
-  const ciclosFechadosBase = useMemo(() => {
+  const [ciclosFechadosBase, setCiclosFechadosBase] = useState<number>(() => {
     try {
       const saved = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_edital_ciclos_fechados') : null;
       return saved ? parseInt(saved, 10) : 0;
     } catch {
       return 0;
     }
+  });
+
+  useEffect(() => {
+    const atualizarCiclosFechados = () => {
+      try {
+        const saved = localStorage.getItem('superestrategico_edital_ciclos_fechados');
+        const parsed = saved ? parseInt(saved, 10) : 0;
+        setCiclosFechadosBase(Number.isFinite(parsed) ? parsed : 0);
+      } catch {
+        // Ignore storage errors
+      }
+    };
+    window.addEventListener('superestrategico_remote_sync', atualizarCiclosFechados);
+    window.addEventListener('superestrategico_config_updated', atualizarCiclosFechados);
+    window.addEventListener('storage', atualizarCiclosFechados);
+    return () => {
+      window.removeEventListener('superestrategico_remote_sync', atualizarCiclosFechados);
+      window.removeEventListener('superestrategico_config_updated', atualizarCiclosFechados);
+      window.removeEventListener('storage', atualizarCiclosFechados);
+    };
   }, []);
 
   const listaRedacoes = useMemo(() => {
@@ -299,7 +534,7 @@ export default function EstatisticasDesempenho({
     // Helper de reconciliação por aula (ACH-F5-08 & ACH-F11-03): reconcilia contadores da aula com o histórico de sessões
     const reconciliarQuestoesAula = (materiaId: string, aula: Aula) => {
       const matObj = materias.find(m => m.id === materiaId || casarMateriaLog(m, materiaId));
-      const logsAula = (historico || []).filter(h => (matObj ? casarMateriaLog(matObj, h.materiaId) : h.materiaId === materiaId) && h.aulaId === aula.id);
+      const logsAula = (historico || []).filter(h => isLogTcuLocal(h) && (matObj ? casarMateriaLog(matObj, h.materiaId) : h.materiaId === materiaId) && h.aulaId === aula.id);
       const qResHist = logsAula.reduce((acc, l) => acc + (l.questoesResolvidas || (l as any).questoes || 0), 0);
       const qAceHist = logsAula.reduce((acc, l) => acc + (l.questoesAcertadas || (l as any).acertos || 0), 0);
       const res = Math.max(0, aula.questoesResolvidas || 0, qResHist);
@@ -313,7 +548,7 @@ export default function EstatisticasDesempenho({
     // Helper de reconciliação analítica por tópico da aula (ACH-F15-01 / ACH-F15-02)
     const reconciliarQuestoesTopico = (materiaId: string, aula: Aula, topicoId: string) => {
       const matObj = materias.find(m => m.id === materiaId || casarMateriaLog(m, materiaId));
-      const logsAula = (historico || []).filter(h => (matObj ? casarMateriaLog(matObj, h.materiaId) : h.materiaId === materiaId) && h.aulaId === aula.id);
+      const logsAula = (historico || []).filter(h => isLogTcuLocal(h) && (matObj ? casarMateriaLog(matObj, h.materiaId) : h.materiaId === materiaId) && h.aulaId === aula.id);
       
       let tQHist = 0;
       let tAHist = 0;
@@ -335,6 +570,26 @@ export default function EstatisticasDesempenho({
           tAHist += a;
           tEHist += e;
           tQHist += q;
+        } else if (aula.topicos && aula.topicos.length > 0 && !l.topicosQuestoes && !l.topicoId) {
+          // Distribui equitativamente as questões do log entre os tópicos cadastrados da aula (ACH-F16-TOP)
+          const numT = aula.topicos.length;
+          const idxTopico = aula.topicos.findIndex(t => t.id === topicoId);
+          if (idxTopico !== -1) {
+            const totQ = Math.max(0, l.questoesResolvidas || ((l.questoesAcertadas || 0) + (l.questoesErradas || 0)));
+            const totA = Math.max(0, l.questoesAcertadas || 0);
+            const baseQ = Math.floor(totQ / numT);
+            const remQ = totQ % numT;
+            const qTop = baseQ + (idxTopico < remQ ? 1 : 0);
+
+            const baseA = Math.floor(totA / numT);
+            const remA = totA % numT;
+            const aTop = baseA + (idxTopico < remA ? 1 : 0);
+
+            const eTop = Math.max(0, qTop - aTop);
+            tAHist += aTop;
+            tEHist += eTop;
+            tQHist += qTop;
+          }
         }
       });
 
@@ -378,6 +633,8 @@ export default function EstatisticasDesempenho({
     const totalConcluidas = metricasConsolidadas.edital.aulasConcluidas;
     let totalEmAndamento = 0;
     let totalNaoIniciadas = 0;
+    let totalTopicosGeral = 0;
+    let totalTopicosConcluidos = 0;
 
     const porMateria = materias.map(mat => {
       const consolidada = metricasConsolidadas.porMateria.find(pm => pm.id === mat.id);
@@ -385,21 +642,28 @@ export default function EstatisticasDesempenho({
       let concluidas = 0;
       let emAndamento = 0;
       let naoIniciadas = 0;
+      let totalTopicos = 0;
+      let topicosConcluidos = 0;
 
       // ACH-F6-04: Partição exata e mutuamente exclusiva (concluidas + emAndamento + naoIniciadas === total)
       mat.aulas.forEach(a => {
         const temTopicosParciaisPendentes = Boolean(
           a.topicos &&
           a.topicos.length > 0 &&
-          a.topicos.some(t => t.concluido) &&
+          a.topicos.some(t => t.concluido || (t.questoesResolvidas || 0) > 0 || (t.questoesAcertadas || 0) > 0 || (t.questoesErradas || 0) > 0) &&
           a.topicos.some(t => !t.concluido)
         );
         const isConcluida = a.status === StatusAula.Concluido && !temTopicosParciaisPendentes;
+        if (Array.isArray(a.topicos) && a.topicos.length > 0) {
+          totalTopicos += a.topicos.length;
+          topicosConcluidos += isConcluida ? a.topicos.length : a.topicos.filter(t => Boolean(t.concluido)).length;
+        }
         if (isConcluida) {
           concluidas++;
         } else {
-          const temLogAula = historico.some(h => casarMateriaLog(mat, h.materiaId) && h.aulaId === a.id);
-          const temTopicoIniciado = Boolean(a.topicos && a.topicos.some(t => t.concluido));
+          // Isolamento estrito: apenas logs do tcu.local (nunca QConcursos ou SuperFlash) marcam aula do Edital como "Em Andamento"
+          const temLogAula = historico.some(h => isLogTcuLocal(h) && casarMateriaLog(mat, h.materiaId) && h.aulaId === a.id);
+          const temTopicoIniciado = Boolean(a.topicos && a.topicos.some(t => t.concluido || (t.questoesResolvidas || 0) > 0));
           const isEmAndamento =
             a.status === StatusAula.LendoPDF ||
             a.status === StatusAula.AssistindoVideo ||
@@ -421,8 +685,11 @@ export default function EstatisticasDesempenho({
 
       totalEmAndamento += emAndamento;
       totalNaoIniciadas += naoIniciadas;
+      totalTopicosGeral += totalTopicos;
+      totalTopicosConcluidos += topicosConcluidos;
 
-      const percConcluido = consolidada ? consolidada.percentualConcluido : (total > 0 ? Math.round((concluidas / total) * 100) : 0);
+      const percConcluido = total > 0 ? Math.round((concluidas / total) * 100) : 0;
+      const percTopicosConcluido = totalTopicos > 0 ? Math.round((topicosConcluidos / totalTopicos) * 100) : percConcluido;
 
       return {
         materia: mat,
@@ -430,43 +697,66 @@ export default function EstatisticasDesempenho({
         concluidas,
         emAndamento,
         naoIniciadas,
-        horas: parseFloat(horas.toFixed(1)),
+        totalTopicos,
+        topicosConcluidos,
+        percTopicosConcluido,
+        horas: parseFloat(horas.toFixed(2)),
         percConcluido
       };
     });
 
     const percGlobalConcluido = metricasConsolidadas.edital.percentualConcluido;
+    const percGlobalTopicos = totalTopicosGeral > 0 ? Math.round((totalTopicosConcluidos / totalTopicosGeral) * 100) : percGlobalConcluido;
     const aulasRestantes = Math.max(0, totalAulasGeral - totalConcluidas);
 
-    // Projeção de conclusão (ACH-31 / ACH-F6-05: usa velocidade real dos últimos 7 dias em paridade com DashboardStats)
+    // Projeção de conclusão: respeita o ritmo escolhido pelo usuário e expõe o ritmo real dos últimos 7 dias como referência
     const concluidoNaSemanaReal = metricasConsolidadas.ritmo.aulasConcluidasUltimos7Dias;
-    const ritmoEfetivoProjecao = concluidoNaSemanaReal > 0 ? concluidoNaSemanaReal : ritmoAulasSemana;
-    const semanasNecessarias = ritmoEfetivoProjecao > 0 ? (aulasRestantes / ritmoEfetivoProjecao) : 0;
+    const ritmoEfetivoProjecao = Math.max(1, ritmoAulasSemana);
+    const semanasNecessarias = aulasRestantes / ritmoEfetivoProjecao;
     const dataEstimadaConclusao = new Date();
     if (semanasNecessarias > 0) {
       dataEstimadaConclusao.setDate(dataEstimadaConclusao.getDate() + Math.round(semanasNecessarias * 7));
     }
-
 
     return {
       totalAulasGeral,
       totalConcluidas,
       totalEmAndamento,
       totalNaoIniciadas,
+      totalTopicosGeral,
+      totalTopicosConcluidos,
+      percGlobalTopicos,
       aulasRestantes,
-      horasTotais: parseFloat(metricasConsolidadas.geral.totalHoras.toFixed(1)),
+      concluidoNaSemanaReal,
+      horasTotais: parseFloat(metricasConsolidadas.geral.totalHoras.toFixed(2)),
       percGlobalConcluido,
       semanasNecessarias,
       dataEstimadaConclusao: dataEstimadaConclusao.toLocaleDateString('pt-BR'),
       porMateria
     };
-  }, [materias, metricasConsolidadas, ritmoAulasSemana]);
+  }, [materias, historico, metricasConsolidadas, ritmoAulasSemana]);
 
   // =========================================================================
   // 3. CÁLCULO GERAL E DOMÍNIO DE FLASHCARDS (SUPERFLASH TCU FSRS-5)
   // =========================================================================
   const estatisticasFlashcards = useMemo(() => {
-    const logsFlash = historico.filter(l => l.tipo === 'Flashcards' || l.tipo === 'Revisão');
+    const logsFlash = (historico || []).filter(l => {
+      if (!l) return false;
+      const isFlash = l.tipo === 'Flashcards' || String(l.id || '').startsWith('superflash_');
+      if (!isFlash) return false;
+
+      const idStr = String(l.id || '');
+      // Exclui estritamente registros de simulação ou seeds antigos
+      if (idStr.startsWith('log_sim_') || idStr.startsWith('sim_seeder_')) return false;
+
+      // Requer origem comprovada do aplicativo nativo SuperFlash TCU
+      const isNativeSuperFlash = (
+        l.origem === 'superflash' ||
+        (l as any).source === 'superflash_tcu_android' ||
+        idStr.startsWith('superflash_')
+      );
+      return isNativeSuperFlash;
+    });
 
     let totalSessoes = logsFlash.length;
     let questoesFlash = 0;
@@ -522,12 +812,22 @@ export default function EstatisticasDesempenho({
               {};
       }
 
-      const totalCards = Number(inv?.totalCards) || (dados.totalQ > 0 ? Math.max(dados.totalQ, 100) : 0);
+      const canonical = SUPERFLASH_CANONICAL_L2[mat.id] || getSuperFlashCanonical(mat.id) || getSuperFlashCanonical(mat.sigla);
+      const nomeSuperFlash = canonical?.nome || inv?.materiaNome || mat.nome;
+      const siglaSuperFlash = canonical?.sigla || inv?.sigla || mat.sigla;
+
+      const totalCards = (inv?.totalCards !== undefined && inv?.totalCards !== null)
+        ? Math.max(0, Number(inv.totalCards))
+        : (dados.totalQ > 0 ? dados.totalQ : 0);
       const topicosL3 = Array.isArray(inv?.topicosL3) ? inv.topicosL3 : [];
-      const totalTopicos = Number(inv?.totalSubtopicosL3 || topicosL3.length || inv?.totalTopicosL2) || (dados.topicosSet.size > 0 ? dados.topicosSet.size : 0);
-      const estabilidadeFSRS = inv?.estabilidadeMediaDias 
+      const totalTopicos = (inv?.totalSubtopicosL3 !== undefined && inv?.totalSubtopicosL3 !== null)
+        ? Math.max(0, Number(inv.totalSubtopicosL3))
+        : (topicosL3.length > 0 ? topicosL3.length : dados.topicosSet.size);
+      
+      // Estabilidade FSRS-5 estrita (sem aproximações sintéticas)
+      const estabilidadeFSRS = (inv?.estabilidadeMediaDias !== undefined && inv?.estabilidadeMediaDias !== null && Number(inv.estabilidadeMediaDias) > 0)
         ? `${Number(inv.estabilidadeMediaDias).toFixed(1)}d`
-        : (dados.sessoes > 0 ? `${(Math.min(30, 2 + dados.sessoes * 1.5)).toFixed(1)}d` : '—');
+        : '—';
 
       totalCardsBaralhoGlobal += totalCards;
       totalTopicosL2Global += totalTopicos;
@@ -536,7 +836,7 @@ export default function EstatisticasDesempenho({
       let corDominio = 'text-[#64748B]';
       let badgeBg = 'bg-[#1E293B]/60 border-[#334155]';
 
-      if (dados.totalQ > 0 || totalCards > 0) {
+      if (dados.totalQ > 0) {
         if (dados.sessoes >= 5 && taxa >= 85) {
           nivelDominio = 'Mestre (Consolidado)';
           corDominio = 'text-emerald-400';
@@ -549,15 +849,17 @@ export default function EstatisticasDesempenho({
           nivelDominio = 'Necessita Reforço';
           corDominio = 'text-amber-400';
           badgeBg = 'bg-amber-950/60 border-amber-500/40';
-        } else {
-          nivelDominio = 'Baralho Importado (Pendente)';
-          corDominio = 'text-purple-300';
-          badgeBg = 'bg-purple-950/40 border-purple-500/30';
         }
+      } else if (totalCards > 0) {
+        nivelDominio = 'Baralho Pronto (Aguardando SRS)';
+        corDominio = 'text-blue-300';
+        badgeBg = 'bg-blue-950/40 border-blue-500/30';
       }
 
       return {
         materia: mat,
+        nomeSuperFlash,
+        siglaSuperFlash,
         sessoes: dados.sessoes,
         horas,
         taxa,
@@ -572,13 +874,21 @@ export default function EstatisticasDesempenho({
       };
     });
 
+    const metaTotals = rawInventory?._meta;
+    const finalTotalCardsGlobal = (metaTotals?.totalCards !== undefined && metaTotals?.totalCards !== null)
+      ? Number(metaTotals.totalCards)
+      : totalCardsBaralhoGlobal;
+    const finalTotalTopicosGlobal = (metaTotals?.totalSubtopicosL3 !== undefined && metaTotals?.totalSubtopicosL3 !== null)
+      ? Number(metaTotals.totalSubtopicosL3)
+      : totalTopicosL2Global;
+
     return {
       totalSessoes,
       tempoHoras: parseFloat((tempoTotalMinutos / 60).toFixed(1)),
       questoesFlash,
       taxaRetencaoGlobal,
-      totalCardsBaralhoGlobal,
-      totalTopicosL2Global,
+      totalCardsBaralhoGlobal: finalTotalCardsGlobal,
+      totalTopicosL2Global: finalTotalTopicosGlobal,
       porMateria
     };
   }, [materias, historico, superflashInventory]);
@@ -587,13 +897,7 @@ export default function EstatisticasDesempenho({
   // 3.1 CÁLCULO ESPECÍFICO DO QCONCURSOS (EXTENSÃO CHROME)
   // =========================================================================
   const estatisticasQConcursos = useMemo(() => {
-    const logsQc = (historico || []).filter(l => 
-      l && l.tipo === 'Questões' && (
-        String(l.id || '').startsWith('qc_') || 
-        String(l.comentarios || '').toLowerCase().includes('qconcursos') ||
-        (l as any).origem === 'qconcursos'
-      )
-    );
+    const logsQc = filtrarLogsQConcursosValidados(historico || []);
 
     let totalQuestoes = 0;
     let totalAcertos = 0;
@@ -621,12 +925,13 @@ export default function EstatisticasDesempenho({
       const matKey = matObj ? matObj.id : String(l.materiaId || 'geral');
 
       if (!porMateriaMap[matKey]) {
+        const isOutras = matKey === 'outras_disciplinas' || matKey === 'outras';
         porMateriaMap[matKey] = {
           materia: {
             id: matKey,
-            sigla: matKey === 'geral' ? 'QC' : matKey.slice(0, 3).toUpperCase(),
-            nome: matKey === 'geral' ? 'QConcursos Geral' : (matKey.charAt(0).toUpperCase() + matKey.slice(1)),
-            cor: '#38BDF8',
+            sigla: isOutras ? 'EXT' : (matKey === 'geral' ? 'QC' : matKey.slice(0, 3).toUpperCase()),
+            nome: isOutras ? 'Outras Disciplinas (Fora do Edital TCU)' : (matKey === 'geral' ? 'QConcursos Geral' : (matKey.charAt(0).toUpperCase() + matKey.slice(1))),
+            cor: isOutras ? '#A855F7' : '#38BDF8',
             aulas: []
           } as Materia,
           total: 0,
@@ -639,19 +944,23 @@ export default function EstatisticasDesempenho({
       porMateriaMap[matKey].total += q;
       porMateriaMap[matKey].acertos += a;
       porMateriaMap[matKey].erros += e;
-      if (l.comentarios) {
+      if (l.banca && l.banca !== 'Desconhecida' && l.banca !== 'Banca') {
+        porMateriaMap[matKey].bancas.add(l.banca);
+      } else if (l.comentarios) {
         const matchBanca = l.comentarios.match(/\[(.*?)\]/);
         if (matchBanca) porMateriaMap[matKey].bancas.add(matchBanca[1]);
       }
     });
 
+    const editalAnalytics = analisarQConcursosPorEdital(materias || [], historico || []);
     const taxaGlobal = totalQuestoes > 0 ? Math.round((totalAcertos / totalQuestoes) * 100) : 0;
     const listaPorMateria = Object.values(porMateriaMap)
       .filter(item => Boolean(item && item.materia))
       .map(item => ({
         ...item,
         taxa: item.total > 0 ? Math.round((item.acertos / item.total) * 100) : 0,
-        bancasStr: Array.from(item.bancas).join(', ') || 'Cebraspe / FGV'
+        bancasStr: Array.from(item.bancas).join(', ') || '—',
+        edital: editalAnalytics.porMateria[item.materia.id] || null
       }))
       .sort((a, b) => b.total - a.total);
 
@@ -660,9 +969,11 @@ export default function EstatisticasDesempenho({
       totalAcertos,
       totalErros,
       taxaGlobal,
-      tempoHoras: parseFloat((tempoTotalMin / 60).toFixed(1)),
+      tempoHoras: parseFloat((tempoTotalMin / 60).toFixed(2)),
       listaPorMateria,
-      recentes: logsQc.slice(-50).reverse()
+      recentes: [...logsQc]
+        .sort((a, b) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime())
+        .slice(0, 50)
     };
   }, [materias, historico]);
 
@@ -693,6 +1004,8 @@ export default function EstatisticasDesempenho({
       return;
     }
 
+    const duracaoFinal = Math.max(0, Number(duracaoMinutosModal) || 0);
+
     // 1. Adicionar Log no Histórico da Sessão
     // NOTA DE AUDITORIA (ACH-01): onAdicionarLog já incrementa a aula de forma atômica no App.tsx.
     // Invocação prévia de onAtualizarAula causava dupla contagem na mesma aula.
@@ -700,7 +1013,7 @@ export default function EstatisticasDesempenho({
       data: new Date(dataResolucao + 'T12:00:00').toISOString(),
       materiaId: materiaModalId,
       aulaId: aulaModalId,
-      duracaoMinutos: Math.round(totalNovas * 2.5),
+      duracaoMinutos: duracaoFinal,
       questoesResolvidas: totalNovas,
       questoesAcertadas: acertos,
       questoesErradas: erros,
@@ -715,6 +1028,8 @@ export default function EstatisticasDesempenho({
 
     setQtdAcertos(0);
     setQtdErros(0);
+    setDuracaoMinutosModal(0);
+    setDuracaoEditadaManualmente(false);
     setObservacoesModal('');
     setModalManualAberto(false);
   };
@@ -759,7 +1074,10 @@ export default function EstatisticasDesempenho({
         {/* Ações de Lançamento e Meta */}
         <div className="flex items-center gap-3 w-full md:w-auto">
           <button
-            onClick={() => setModalManualAberto(true)}
+            onClick={() => {
+              setDuracaoEditadaManualmente(false);
+              setModalManualAberto(true);
+            }}
             className="w-full sm:w-auto px-4 py-2.5 bg-gradient-to-r from-[#C5A059] to-[#D4AF37] hover:from-[#B38F46] hover:to-[#C5A059] text-[#0C0E12] rounded-lg font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-lg cursor-pointer transform active:scale-95 touch-manipulation min-h-[42px] sm:min-h-0"
           >
             <PlusCircle size={16} />
@@ -913,8 +1231,9 @@ export default function EstatisticasDesempenho({
                   inputMode="numeric"
                   min="50"
                   max="100"
-                  value={metaAssertividade}
-                  onChange={e => setMetaAssertividade(parseInt(e.target.value) || 80)}
+                  value={metaAssertividadeInput}
+                  onChange={e => handleAlterarMetaAssertividade(e.target.value, false)}
+                  onBlur={e => handleAlterarMetaAssertividade(e.target.value, true)}
                   className="w-16 min-h-[38px] p-2 bg-[#0C0E12] border border-[#1E293B] rounded text-center text-xs font-mono text-[#C5A059] font-bold focus:outline-none touch-manipulation"
                 />
                 <span className="text-xs text-[#C5A059]">%</span>
@@ -1350,7 +1669,7 @@ export default function EstatisticasDesempenho({
                 {estatisticasAulas.totalConcluidas}
               </span>
               <span className="text-[10px] text-emerald-500/80 font-sans mt-0.5 block">
-                {estatisticasAulas.percGlobalConcluido}% de cobertura total
+                {estatisticasAulas.percGlobalConcluido}% aulas · {estatisticasAulas.totalTopicosConcluidos}/{estatisticasAulas.totalTopicosGeral} tópicos ({estatisticasAulas.percGlobalTopicos}%)
               </span>
             </div>
 
@@ -1365,7 +1684,7 @@ export default function EstatisticasDesempenho({
             <div className="bg-[#0F172A] border border-[#C5A059]/30 rounded-xl p-4 shadow-sm">
               <span className="text-[10px] text-[#C5A059] uppercase font-mono tracking-wider block">Horas Acumuladas</span>
               <span className="text-2xl sm:text-3xl font-bold font-mono text-[#C5A059] mt-1 block">
-                {estatisticasAulas.horasTotais}h
+                {estatisticasAulas.horasTotais.toFixed(2)}h
               </span>
               <span className="text-[10px] text-[#64748B] font-sans mt-0.5 block">Tempo líquido registrado</span>
             </div>
@@ -1381,12 +1700,12 @@ export default function EstatisticasDesempenho({
                     Calculadora & Projeção de Fechamento do Edital
                   </h3>
                   <p className="text-[11px] text-[#94A3B8]">
-                    Estimativa matemática de quando você finalizará 100% das 284 aulas
+                    Estimativa matemática de quando você finalizará 100% das {estatisticasAulas.totalAulasGeral} aulas
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] text-[#94A3B8] font-mono">Ritmo Semanal:</span>
                 <input 
                   type="number"
@@ -1398,6 +1717,16 @@ export default function EstatisticasDesempenho({
                   className="w-16 min-h-[38px] p-2 bg-[#0C0E12] border border-[#1E293B] rounded text-center text-xs font-mono text-[#C5A059] font-bold focus:outline-none touch-manipulation"
                 />
                 <span className="text-xs text-[#94A3B8]">aulas/sem</span>
+                {estatisticasAulas.concluidoNaSemanaReal > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleAlterarRitmoAulas(estatisticasAulas.concluidoNaSemanaReal)}
+                    className="px-2 py-1 rounded bg-[#0C0E12] border border-[#334155] hover:border-[#38BDF8] text-[10px] font-mono text-[#38BDF8] cursor-pointer transition-colors"
+                    title="Aplicar seu ritmo real concluído nos últimos 7 dias"
+                  >
+                    Real 7d: {estatisticasAulas.concluidoNaSemanaReal}/sem
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1432,7 +1761,7 @@ export default function EstatisticasDesempenho({
           <div className="bg-[#0F172A] border border-[#1E293B] rounded-xl p-5 shadow-lg space-y-3">
             <h3 className="text-sm font-bold uppercase font-mono text-white tracking-wider flex items-center gap-2">
               <Layers size={16} className="text-[#C5A059]" />
-              Distribuição Geral de Status das 284 Aulas
+              Distribuição Geral de Status das {estatisticasAulas.totalAulasGeral} Aulas
             </h3>
 
             <div className="w-full bg-[#0C0E12] h-6 rounded-lg overflow-hidden flex border border-[#1E293B]">
@@ -1477,7 +1806,10 @@ export default function EstatisticasDesempenho({
             </h3>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {estatisticasAulas.porMateria.map(item => (
+              {estatisticasAulas.porMateria.map(item => {
+                const isExpanded = aba2MateriaExpandida === item.materia.id;
+                const aulasComTopicos = (item.materia.aulas || []).filter(a => Array.isArray(a.topicos) && a.topicos.length > 0);
+                return (
                 <div key={item.materia.id} className="bg-[#0C0E12] border border-[#1E293B] rounded-xl p-4 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2 min-w-0 flex-1 mr-2">
@@ -1500,12 +1832,78 @@ export default function EstatisticasDesempenho({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] font-mono text-[#64748B]">
-                    <span>{item.concluidas} de {item.total} aulas concluídas</span>
-                    <span>{item.horas}h líquidas</span>
+                  <div className="flex items-center justify-between text-[11px] font-mono text-[#64748B] gap-2">
+                    <span className="truncate">
+                      {item.concluidas} de {item.total} concluídas
+                      {item.emAndamento > 0 ? <span className="text-sky-400"> · {item.emAndamento} em andamento</span> : null}
+                    </span>
+                    <span className="shrink-0">{item.horas}h líquidas</span>
                   </div>
+
+                  {item.totalTopicos > 0 && (
+                    <div className="pt-1.5 border-t border-[#1E293B]/70 space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] font-mono text-[#94A3B8]">
+                        <span>Progressão por Tópicos: <strong className="text-[#38BDF8]">{item.topicosConcluidos}/{item.totalTopicos} ({item.percTopicosConcluido}%)</strong></span>
+                        {aulasComTopicos.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAba2MateriaExpandida(isExpanded ? null : item.materia.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] text-[#38BDF8] text-[10px] font-sans font-semibold cursor-pointer transition-colors"
+                          >
+                            {isExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                            {isExpanded ? 'Ocultar Tópicos' : 'Ver Tópicos'}
+                          </button>
+                        )}
+                      </div>
+                      <div className="w-full bg-[#1E293B] h-1.5 rounded-full overflow-hidden">
+                        <div
+                          className="bg-sky-500 h-full transition-all"
+                          style={{ width: `${item.percTopicosConcluido}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {isExpanded && aulasComTopicos.length > 0 && (
+                    <div className="mt-2 pt-2 border-t border-[#1E293B] space-y-2 max-h-56 overflow-y-auto pr-1">
+                      {aulasComTopicos.map(aula => {
+                        const tops = aula.topicos || [];
+                        const concT = tops.filter(t => Boolean(t.concluido)).length;
+                        return (
+                          <div key={aula.id} className="bg-[#0F172A]/80 border border-[#1E293B] rounded-lg p-2 space-y-1">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-white gap-2">
+                              <span className="truncate">{aula.titulo}</span>
+                              <span className={`font-mono text-[10px] shrink-0 ${concT === tops.length ? 'text-emerald-400' : 'text-[#94A3B8]'}`}>
+                                {concT}/{tops.length} tóp.
+                              </span>
+                            </div>
+                            <div className="space-y-0.5 pl-1">
+                              {tops.map(tp => {
+                                const qTot = tp.questoesResolvidas || 0;
+                                const qAc = tp.questoesAcertadas || 0;
+                                const pctTp = qTot > 0 ? Math.round((qAc / qTot) * 100) : null;
+                                return (
+                                  <div key={tp.id} className="flex items-center justify-between text-[10px] gap-2">
+                                    <span className={`truncate ${tp.concluido ? 'text-emerald-400' : 'text-[#94A3B8]'}`}>
+                                      {tp.concluido ? '✓' : '○'} {tp.titulo}
+                                    </span>
+                                    {qTot > 0 && (
+                                      <span className="font-mono text-[9px] text-[#38BDF8] shrink-0">
+                                        {qAc}/{qTot} Q ({pctTp}%)
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </motion.div>
@@ -1562,10 +1960,10 @@ export default function EstatisticasDesempenho({
             <div className="bg-[#0F172A] border border-emerald-500/20 rounded-xl p-4 shadow-sm col-span-2 sm:col-span-1">
               <span className="text-[10px] text-emerald-400 uppercase font-mono tracking-wider block">Retenção FSRS-5</span>
               <span className="text-2xl sm:text-3xl font-bold font-mono text-emerald-400 mt-1 block">
-                {estatisticasFlashcards.questoesFlash > 0 ? `${estatisticasFlashcards.taxaRetencaoGlobal}%` : (estatisticasFlashcards.totalSessoes > 0 ? '—' : '0%')}
+                {estatisticasFlashcards.questoesFlash > 0 ? `${estatisticasFlashcards.taxaRetencaoGlobal}%` : '—'}
               </span>
               <span className="text-[10px] text-emerald-500/80 font-sans mt-0.5 block">
-                {estatisticasFlashcards.questoesFlash > 0 ? 'Média de retenção ativa' : 'Nenhuma sessão'}
+                {estatisticasFlashcards.questoesFlash > 0 ? 'Média de retenção ativa' : 'Nenhuma sessão ativa'}
               </span>
             </div>
           </div>
@@ -1615,9 +2013,9 @@ export default function EstatisticasDesempenho({
                     <div className="flex items-center justify-between gap-2 border-b border-[#1E293B]/60 pb-2">
                       <div className="flex items-center gap-2 min-w-0 flex-1 mr-2">
                         <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] font-bold shrink-0">
-                          {item.materia.sigla}
+                          {item.siglaSuperFlash || item.materia.sigla}
                         </span>
-                        <span className="font-semibold text-xs text-white truncate min-w-0">{item.materia.nome}</span>
+                        <span className="font-semibold text-xs text-white truncate min-w-0">{item.nomeSuperFlash || item.materia.nome}</span>
                       </div>
                       <span className={`inline-block px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border shrink-0 ${item.badgeBg} ${item.corDominio}`}>
                         {item.nivelDominio}
@@ -1716,9 +2114,9 @@ export default function EstatisticasDesempenho({
                                 </button>
                               )}
                               <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] mr-1">
-                                {item.materia.sigla}
+                                {item.siglaSuperFlash || item.materia.sigla}
                               </span>
-                              <span className="truncate">{item.materia.nome}</span>
+                              <span className="truncate">{item.nomeSuperFlash || item.materia.nome}</span>
                             </div>
                           </td>
                           <td className="py-3 px-3 text-center text-white font-bold">
@@ -1766,7 +2164,7 @@ export default function EstatisticasDesempenho({
                               <div className="space-y-2">
                                 <div className="flex items-center justify-between text-xs font-mono text-[#94A3B8] border-b border-[#1E293B]/80 pb-2">
                                   <span className="font-bold text-[#38BDF8] flex items-center gap-1.5">
-                                    <Layers size={14} /> Subtópicos Canônicos (L3) de [{item.materia.sigla}] {item.materia.nome}
+                                    <Layers size={14} /> Subtópicos Canônicos (L3) de [{item.siglaSuperFlash || item.materia.sigla}] {item.nomeSuperFlash || item.materia.nome}
                                   </span>
                                   <span className="text-[11px] text-[#64748B]">
                                     Total: {item.topicosL3.length} tópicos mapeados no SuperFlash
@@ -1839,7 +2237,7 @@ export default function EstatisticasDesempenho({
                 }`}>
                   {estatisticasQConcursos.taxaGlobal}%
                 </span>
-                <span className="text-[10px] text-[#64748B] font-mono">Cebraspe/FGV</span>
+                <span className="text-[10px] text-[#64748B] font-mono">global</span>
               </div>
             </div>
 
@@ -1874,10 +2272,33 @@ export default function EstatisticasDesempenho({
                 <Sparkles size={16} className="text-[#C5A059]" /> Captura Automática QConcursos Ativa
               </h4>
               <p className="text-[#94A3B8]">
-                A extensão do Chrome envia automaticamente cada resolução para <code className="text-[#38BDF8] bg-[#0C0E12] px-1 py-0.5 rounded">http://tcu.local/api/questoes</code> via rede local ou Tailscale.
+                A extensão do Chrome envia automaticamente cada resolução para <code className="text-[#38BDF8] bg-[#0C0E12] px-1 py-0.5 rounded">http://tcu.local/api/qconcursos/ingest</code> via rede local ou Tailscale.
               </p>
+              {purgeFeedback && (
+                <p className="text-[11px] font-semibold text-emerald-400 mt-1 animate-pulse">
+                  {purgeFeedback}
+                </p>
+              )}
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                onClick={() => handlePurgeQConcursosGhosts(false)}
+                disabled={purgingQc}
+                className="px-3 py-1.5 bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-sm"
+                title="Expurgar os 1.177 registros indevidos de falso positivo em Português, testes em CEX e seeds"
+              >
+                <Trash2 size={13} />
+                {purgingQc ? 'Expurgando...' : 'Limpar Falsos Positivos & Testes'}
+              </button>
+              <button
+                onClick={() => handlePurgeQConcursosGhosts(true)}
+                disabled={purgingQc}
+                className="px-3 py-1.5 bg-[#1E293B] hover:bg-rose-950/40 border border-[#334155] hover:border-rose-500/40 text-[#94A3B8] hover:text-rose-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-sm"
+                title="Zerar completamente todas as questões da extensão e começar do zero limpo"
+              >
+                <RotateCcw size={13} />
+                Zerar Histórico QC
+              </button>
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-950/60 border border-emerald-500/40 text-emerald-400 rounded-full font-mono text-[10px]">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Endpoint Pronto
               </span>
@@ -1906,56 +2327,182 @@ export default function EstatisticasDesempenho({
                     <th className="py-3 px-3 text-center">Acertos</th>
                     <th className="py-3 px-3 text-center">Erros</th>
                     <th className="py-3 px-3 text-center">Assertividade</th>
-                    <th className="py-3 px-4 text-center">Bancas Registradas</th>
+                    <th className="py-3 px-3 text-center">Cobertura (/material)</th>
+                    <th className="py-3 px-4 text-center">Bancas</th>
+                    <th className="py-3 px-3 text-center">Aulas/Tópicos</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#1E293B]/60 font-mono">
                   {estatisticasQConcursos.listaPorMateria.map((item, idx) => {
                     const matKey = item.materia?.id || `qc-unknown-${idx}`;
+                    const ed = item.edital;
+                    const isExpanded = qcMateriaExpandida === matKey;
+                    const concentrado = ed && ed.total >= 10 && ed.totalAulas > 1 && ed.concentracaoMaxAulaPct >= 60;
                     return (
-                      <tr key={`qc-mat-${matKey}`} className="hover:bg-[#1E293B]/20 transition-colors">
-                        <td className="py-3 px-4 font-sans text-white font-semibold">
-                          <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] mr-2">
-                            {item.materia?.sigla || 'QC'}
-                          </span>
-                          {item.materia?.nome || 'Disciplina Geral'}
-                        </td>
-                        <td className="py-3 px-3 text-center text-white font-bold">
-                          {item.total > 0 ? item.total : '—'}
-                        </td>
-                        <td className="py-3 px-3 text-center text-emerald-400 font-bold">
-                          {item.acertos > 0 ? item.acertos : '—'}
-                        </td>
-                        <td className="py-3 px-3 text-center text-rose-400 font-bold">
-                          {item.erros > 0 ? item.erros : '—'}
-                        </td>
-                        <td className="py-3 px-3 text-center">
-                          {item.total > 0 ? (
-                            <div className="flex items-center justify-center gap-2">
-                              <span className={`font-bold ${
-                                item.taxa >= 80 ? 'text-emerald-400' :
-                                item.taxa >= 60 ? 'text-[#C5A059]' : 'text-rose-400'
-                              }`}>
-                                {item.taxa}%
-                              </span>
-                              <div className="w-16 h-1.5 bg-[#1E293B] rounded-full overflow-hidden hidden sm:block">
-                                <div 
-                                  className={`h-full ${
-                                    item.taxa >= 80 ? 'bg-emerald-500' :
-                                    item.taxa >= 60 ? 'bg-[#C5A059]' : 'bg-rose-500'
-                                  }`} 
-                                  style={{ width: `${item.taxa}%` }}
-                                />
+                      <Fragment key={`qc-mat-${matKey}`}>
+                        <tr className="hover:bg-[#1E293B]/20 transition-colors">
+                          <td className="py-3 px-4 font-sans text-white font-semibold">
+                            <span className="px-1.5 py-0.5 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-[10px] mr-2">
+                              {item.materia?.sigla || 'QC'}
+                            </span>
+                            {item.materia?.nome || 'Disciplina Geral'}
+                          </td>
+                          <td className="py-3 px-3 text-center text-white font-bold">
+                            {item.total > 0 ? item.total : '—'}
+                          </td>
+                          <td className="py-3 px-3 text-center text-emerald-400 font-bold">
+                            {item.acertos > 0 ? item.acertos : '—'}
+                          </td>
+                          <td className="py-3 px-3 text-center text-rose-400 font-bold">
+                            {item.erros > 0 ? item.erros : '—'}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            {item.total > 0 ? (
+                              <div className="flex items-center justify-center gap-2">
+                                <span className={`font-bold ${
+                                  item.taxa >= 80 ? 'text-emerald-400' :
+                                  item.taxa >= 60 ? 'text-[#C5A059]' : 'text-rose-400'
+                                }`}>
+                                  {item.taxa}%
+                                </span>
+                                <div className="w-16 h-1.5 bg-[#1E293B] rounded-full overflow-hidden hidden sm:block">
+                                  <div 
+                                    className={`h-full ${
+                                      item.taxa >= 80 ? 'bg-emerald-500' :
+                                      item.taxa >= 60 ? 'bg-[#C5A059]' : 'bg-rose-500'
+                                    }`} 
+                                    style={{ width: `${item.taxa}%` }}
+                                  />
+                                </div>
                               </div>
-                            </div>
-                          ) : (
-                            <span className="text-[#64748B]">Sem dados</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-center text-[10px] text-[#94A3B8]">
-                          {item.bancasStr}
-                        </td>
-                      </tr>
+                            ) : (
+                              <span className="text-[#64748B]">Sem dados</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            {ed && ed.totalAulas > 0 ? (
+                              <div className="flex flex-col items-center gap-0.5">
+                                <span className="text-[11px] font-bold text-[#38BDF8]">
+                                  {ed.aulasTestadas}/{ed.totalAulas} aulas ({ed.coberturaAulasPct}%)
+                                </span>
+                                {concentrado && (
+                                  <span
+                                    className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-sans"
+                                    title={`${ed.concentracaoMaxAulaPct}% das questões concentradas em ${ed.aulaMaisConcentrada?.titulo || '1 aula'}`}
+                                  >
+                                    ⚠️ {ed.concentracaoMaxAulaPct}% em 1 aula
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-[#64748B]">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-center text-[10px] text-[#94A3B8]">
+                            {item.bancasStr}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            {ed && ed.totalAulas > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => setQcMateriaExpandida(isExpanded ? null : matKey)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1E293B] hover:bg-[#334155] text-[#38BDF8] text-[10px] font-sans font-semibold cursor-pointer transition-colors"
+                              >
+                                {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                                {isExpanded ? 'Ocultar' : 'Raio-X'}
+                              </button>
+                            ) : (
+                              <span className="text-[#64748B]">—</span>
+                            )}
+                          </td>
+                        </tr>
+                        {isExpanded && ed && (
+                          <tr className="bg-[#090D16]/90">
+                            <td colSpan={8} className="p-4 font-sans text-xs">
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                <div className="bg-[#0F172A] border border-rose-500/30 rounded-lg p-3 space-y-2">
+                                  <div className="font-bold text-rose-400 text-[11px] uppercase flex items-center justify-between">
+                                    <span>🔴 Críticas (&lt; 60%)</span>
+                                    <span>{ed.aulasCriticas.length}</span>
+                                  </div>
+                                  {ed.aulasCriticas.length === 0 ? (
+                                    <p className="text-[11px] text-[#64748B]">Nenhuma aula crítica nesta disciplina.</p>
+                                  ) : (
+                                    <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                                      {ed.aulasCriticas.map(au => (
+                                        <div key={au.aulaId} className="text-[11px] border-b border-[#1E293B] pb-1">
+                                          <div className="flex justify-between text-white font-semibold gap-2">
+                                            <span className="truncate">{au.titulo}</span>
+                                            <span className="text-rose-400 shrink-0">{au.taxa}% ({au.acertos}/{au.total})</span>
+                                          </div>
+                                          {au.topicos.filter(t => t.total > 0).map(tp => (
+                                            <div key={tp.topicoId} className="text-[10px] text-[#94A3B8] flex justify-between pl-2 mt-0.5">
+                                              <span className="truncate">↳ {tp.titulo}</span>
+                                              <span className="shrink-0">{tp.taxa}% ({tp.acertos}/{tp.total})</span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="bg-[#0F172A] border border-emerald-500/30 rounded-lg p-3 space-y-2">
+                                  <div className="font-bold text-emerald-400 text-[11px] uppercase flex items-center justify-between">
+                                    <span>🟢 Fortes &amp; Atenção (≥ 60%)</span>
+                                    <span>{ed.aulasFortes.length + ed.aulasAtencao.length}</span>
+                                  </div>
+                                  {ed.aulasFortes.length + ed.aulasAtencao.length === 0 ? (
+                                    <p className="text-[11px] text-[#64748B]">Nenhuma aula testada ≥ 60% ainda.</p>
+                                  ) : (
+                                    <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                                      {[...ed.aulasFortes, ...ed.aulasAtencao].map(au => (
+                                        <div key={au.aulaId} className="text-[11px] border-b border-[#1E293B] pb-1">
+                                          <div className="flex justify-between text-white font-semibold gap-2">
+                                            <span className="truncate">{au.titulo}</span>
+                                            <span className={`shrink-0 ${au.status === 'DOMINADO' ? 'text-emerald-400' : 'text-amber-400'}`}>
+                                              {au.taxa}% ({au.acertos}/{au.total})
+                                            </span>
+                                          </div>
+                                          {au.topicos.filter(t => t.total > 0).map(tp => (
+                                            <div key={tp.topicoId} className="text-[10px] text-[#94A3B8] flex justify-between pl-2 mt-0.5">
+                                              <span className="truncate">↳ {tp.titulo}</span>
+                                              <span className="shrink-0">{tp.taxa}% ({tp.acertos}/{tp.total})</span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="bg-[#0F172A] border border-slate-700 rounded-lg p-3 space-y-2">
+                                  <div className="font-bold text-[#94A3B8] text-[11px] uppercase flex items-center justify-between">
+                                    <span>⚪ Pontos Cegos (/material)</span>
+                                    <span>{ed.aulasNaoTestadas.length} aulas (0 Q)</span>
+                                  </div>
+                                  {ed.aulasNaoTestadas.length === 0 ? (
+                                    <p className="text-[11px] text-emerald-400">100% das aulas já possuem questões no QConcursos!</p>
+                                  ) : (
+                                    <div className="space-y-1 max-h-44 overflow-y-auto">
+                                      {ed.aulasNaoTestadas.slice(0, 10).map(au => (
+                                        <div key={au.aulaId} className="text-[11px] text-[#94A3B8] truncate">
+                                          • {au.titulo}
+                                        </div>
+                                      ))}
+                                      {ed.aulasNaoTestadas.length > 10 && (
+                                        <div className="text-[10px] text-[#64748B] italic">
+                                          + {ed.aulasNaoTestadas.length - 10} aula(s) ainda sem questões...
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
                     );
                   })}
                 </tbody>
@@ -1992,33 +2539,115 @@ export default function EstatisticasDesempenho({
                 {estatisticasQConcursos.recentes.map(log => {
                   const acertou = (log.questoesAcertadas || 0) > 0;
                   const dataFmt = new Date(log.data).toLocaleString('pt-BR', {
-                    day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
+                    timeZone: 'America/Sao_Paulo',
+                    day: '2-digit',
+                    month: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit'
                   });
+                  const matMapeada = (materias || []).find(m => casarMateriaLog(m, log.materiaId));
+                  const aulaMapeada = matMapeada?.aulas?.find(a => a.id === log.aulaId);
+
+                  // Extrai metadados do log ou de comentários
+                  const qCode = log.questionId || (log.comentarios ? (log.comentarios.match(/\b(Q\d{4,8})\b/i)?.[1] || '') : '') || log.id;
+                  const numLimpo = qCode.replace(/\D/g, '');
+                  const qcUrl = numLimpo && numLimpo.length >= 4 ? `https://www.qconcursos.com/questoes-de-concursos/questoes/${numLimpo}` : null;
+                  
+                  const isForaEdital = log.materiaId === 'outras_disciplinas' || log.materiaId === 'outras' || (log as any).materiaSigla === 'EXT';
+                  const materiaNomeExibicao = log.disciplinaQC || (isForaEdital ? 'Outras Disciplinas' : (log.materiaId ? log.materiaId.replace(/_/g, ' ') : 'Geral'));
+                  
+                  // Extração limpa e estruturada de tópicos múltiplos
+                  let topicosLista: string[] = [];
+                  if (Array.isArray(log.topicosQC) && log.topicosQC.length > 0) {
+                    topicosLista = log.topicosQC;
+                  } else if (log.comentarios) {
+                    const semPrefixo = log.comentarios.replace(/^QConcursos.*?: /, '').replace(/^\[.*?\]\s*/, '');
+                    if (semPrefixo) {
+                      topicosLista = semPrefixo.split(/\s*>\s*|\s*›\s*/).filter(Boolean);
+                    }
+                  }
+
                   return (
-                    <div key={log.id} className="p-3.5 hover:bg-[#1E293B]/20 transition-colors flex items-center justify-between gap-3 text-xs">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className={`p-1.5 rounded-lg shrink-0 ${acertou ? 'bg-emerald-950/60 text-emerald-400' : 'bg-rose-950/60 text-rose-400'}`}>
+                    <div key={log.id} className="p-3.5 hover:bg-[#1E293B]/20 transition-colors flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs border-b border-[#1E293B]/40 last:border-0">
+                      <div className="flex items-start gap-3 min-w-0 w-full sm:w-auto flex-1">
+                        <div className={`p-1.5 rounded-lg shrink-0 mt-0.5 ${acertou ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-500/30' : 'bg-rose-950/60 text-rose-400 border border-rose-500/30'}`}>
                           {acertou ? <CheckCircle size={16} /> : <XCircle size={16} />}
                         </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-white truncate">
-                              {log.materiaId}
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          {/* LINHA 1: METADADOS PRINCIPAIS */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {qcUrl ? (
+                              <a href={qcUrl} target="_blank" rel="noopener noreferrer" className="font-bold text-[#38BDF8] hover:underline font-mono bg-[#38BDF8]/10 px-2 py-0.5 rounded border border-[#38BDF8]/20">
+                                {qCode} ↗
+                              </a>
+                            ) : (
+                              <span className="font-bold text-white font-mono bg-[#1E293B] px-2 py-0.5 rounded">{qCode}</span>
+                            )}
+
+                            {log.banca && log.banca !== 'Desconhecida' && log.banca !== 'Banca' && (
+                              <span className="px-1.5 py-0.5 bg-[#C5A059]/15 text-[#C5A059] border border-[#C5A059]/40 rounded font-mono text-[10px] font-semibold">
+                                {log.banca}
+                              </span>
+                            )}
+
+                            {log.ano && (
+                              <span className="px-1.5 py-0.5 bg-[#1E293B] text-[#94A3B8] border border-[#334155] rounded font-mono text-[10px]">
+                                {log.ano}
+                              </span>
+                            )}
+
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${isForaEdital ? 'bg-purple-950/50 text-purple-300 border-purple-500/30' : 'bg-[#C5A059]/10 text-[#C5A059] border-[#C5A059]/30'}`}>
+                              {isForaEdital ? 'Fora do Edital' : 'Edital TCU'}
                             </span>
-                            <span className="text-[10px] font-mono text-[#64748B]">
-                              {log.aulaId}
-                            </span>
+
+                            {log.aulaId && (
+                              <span
+                                className="px-1.5 py-0.5 bg-[#0C0E12] text-[#38BDF8] border border-[#38BDF8]/30 rounded font-mono text-[10px] truncate max-w-[200px]"
+                                title={aulaMapeada?.titulo || log.aulaId}
+                              >
+                                {aulaMapeada ? `${log.aulaId} · ${aulaMapeada.titulo}` : log.aulaId}
+                              </span>
+                            )}
+
+                            {log.orgao && (
+                              <span className="text-[#94A3B8] text-[10px] truncate max-w-[220px] flex items-center gap-1" title={log.orgao}>
+                                🏛️ {log.orgao}
+                              </span>
+                            )}
+
+                            {log.cargo && (
+                              <span className="text-[#64748B] text-[10px] truncate max-w-[180px] flex items-center gap-1" title={log.cargo}>
+                                💼 {log.cargo}
+                              </span>
+                            )}
                           </div>
-                          {log.comentarios && (
-                            <p className="text-[11px] text-[#94A3B8] truncate mt-0.5">
-                              {log.comentarios}
-                            </p>
-                          )}
+
+                          {/* LINHA 2: DISCIPLINA E TÓPICOS GRANULARES */}
+                          <div className="text-[11px] text-[#CBD5E1] flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-white capitalize bg-[#1E293B]/80 px-1.5 py-0.5 rounded">
+                              📚 {materiaNomeExibicao}
+                            </span>
+                            {topicosLista.length > 0 ? (
+                              <div className="flex flex-wrap items-center gap-1">
+                                {topicosLista.map((top, idx) => (
+                                  <span key={idx} className="flex items-center gap-1 text-[#94A3B8] bg-[#0C0E12] px-1.5 py-0.5 rounded border border-[#1E293B]/60 text-[10px]">
+                                    {idx > 0 && <span className="text-[#64748B]">›</span>}
+                                    {top}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-[#64748B] text-[10px]">
+                                {log.aulaId}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
-                      <div className="text-right shrink-0 font-mono text-[10px] text-[#64748B]">
-                        <span>{dataFmt}</span>
-                        <div className="text-[9px] text-[#38BDF8]">
+
+                      <div className="text-right shrink-0 font-mono text-[10px] text-[#64748B] self-end sm:self-auto space-y-0.5">
+                        <div>{dataFmt}</div>
+                        <div className={`text-[11px] font-bold ${acertou ? 'text-emerald-400' : 'text-rose-400'}`}>
                           {acertou ? '+1 Acerto' : '+1 Erro'}
                         </div>
                       </div>
@@ -2120,17 +2749,42 @@ export default function EstatisticasDesempenho({
                 </div>
               </div>
 
-              <div>
-                <label className="block text-[#94A3B8] uppercase font-mono text-[10px] mb-1 flex items-center gap-1">
-                  <Calendar size={12} /> Data da Resolução:
-                </label>
-                <input
-                  type="date"
-                  value={dataResolucao}
-                  onChange={e => setDataResolucao(e.target.value)}
-                  className="w-full p-2 bg-[#0C0E12] border border-[#1E293B] rounded-lg font-mono text-[#E2E8F0] focus:border-[#C5A059] focus:outline-none"
-                  required
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[#94A3B8] uppercase font-mono text-[10px] mb-1 flex items-center gap-1">
+                    <Calendar size={12} /> Data da Resolução:
+                  </label>
+                  <input
+                    type="date"
+                    value={dataResolucao}
+                    onChange={e => setDataResolucao(e.target.value)}
+                    className="w-full p-2 bg-[#0C0E12] border border-[#1E293B] rounded-lg font-mono text-[#E2E8F0] focus:border-[#C5A059] focus:outline-none"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[#94A3B8] uppercase font-mono text-[10px] mb-1 flex items-center gap-1">
+                    <Clock size={12} /> Tempo Gasto (min):
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    value={duracaoMinutosModal}
+                    onChange={e => {
+                      setDuracaoEditadaManualmente(true);
+                      const parsed = parseInt(e.target.value, 10);
+                      setDuracaoMinutosModal(Number.isFinite(parsed) ? Math.max(0, parsed) : 0);
+                    }}
+                    className="w-full p-2 bg-[#0C0E12] border border-[#1E293B] rounded-lg font-mono text-[#E2E8F0] focus:border-[#C5A059] focus:outline-none"
+                    placeholder="0"
+                    required
+                  />
+                  <span className="block text-[9px] text-[#64748B] font-mono mt-1">
+                    Sugestão ~2,5 min/questão (0 = sem tempo)
+                  </span>
+                </div>
               </div>
 
               <div>
@@ -2173,11 +2827,11 @@ export default function EstatisticasDesempenho({
             <div className="flex items-start justify-between gap-3 border-b border-[#1E293B] pb-3 shrink-0">
               <div className="flex items-center gap-2.5">
                 <span className="px-2 py-1 bg-[#C5A059]/20 text-[#C5A059] rounded font-mono text-xs font-bold">
-                  {materiaDetalhesModal.materia.sigla}
+                  {materiaDetalhesModal.siglaSuperFlash || materiaDetalhesModal.materia.sigla}
                 </span>
                 <div>
                   <h3 className="text-base sm:text-lg font-bold text-white font-display">
-                    {materiaDetalhesModal.materia.nome}
+                    {materiaDetalhesModal.nomeSuperFlash || materiaDetalhesModal.materia.nome}
                   </h3>
                   <p className="text-xs text-[#94A3B8] font-mono mt-0.5">
                     {materiaDetalhesModal.totalCards.toLocaleString('pt-BR')} Flashcards • {materiaDetalhesModal.totalTopicos} Subtópicos (L3)

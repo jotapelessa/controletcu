@@ -1,7 +1,8 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : (typeof process !== 'undefined' && process.env ? process.env : {});
+const supabaseUrl = env.VITE_SUPABASE_URL || '';
+const supabaseAnonKey = env.VITE_SUPABASE_ANON_KEY || '';
 
 export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 
@@ -11,23 +12,43 @@ if (!isSupabaseConfigured) {
   );
 }
 
+const SUPABASE_FETCH_TIMEOUT_MS = 15000;
+
+const fetchWithTimeout: typeof fetch = async (input, init) => {
+  if (init?.signal) {
+    return fetch(input, init);
+  }
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), SUPABASE_FETCH_TIMEOUT_MS);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+};
+
 // Inicializa o cliente Supabase com valores reais ou fallbacks seguros para evitar travamento do bundle de produção
 export const supabase = createClient(
   supabaseUrl || 'https://placeholder-project.supabase.co',
-  supabaseAnonKey || 'placeholder-anon-key'
+  supabaseAnonKey || 'placeholder-anon-key',
+  {
+    global: { fetch: fetchWithTimeout }
+  }
 );
 
 /**
  * Cria um cliente Supabase com token de autorização Bearer explícito.
- * Garante que operações PostgREST usem auth.uid() do usuário sem race condition.
+ * Usa o callback oficial `accessToken` do supabase-js v2 para evitar múltiplos GoTrueClients
+ * e garantir que operações PostgREST sempre usem auth.uid() do usuário sem race condition.
  */
 export const getAuthenticatedClient = (accessToken: string) => {
+  const token = (accessToken || '').trim();
   return createClient(
     supabaseUrl || 'https://placeholder-project.supabase.co',
     supabaseAnonKey || 'placeholder-anon-key',
     {
-      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-      global: { headers: { Authorization: `Bearer ${accessToken}` } }
+      accessToken: async () => token,
+      global: { fetch: fetchWithTimeout }
     }
   );
 };

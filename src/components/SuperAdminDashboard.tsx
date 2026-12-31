@@ -305,22 +305,22 @@ export default function SuperAdminDashboard({ currentAdminEmail }: SuperAdminDas
         </div>
 
         {/* Abas Administrativas */}
-        <div className="flex bg-[#0C0E12] p-1 border border-[#1E293B] rounded text-xs font-mono">
+        <div className="flex bg-[#0C0E12] p-1 border border-[#1E293B] rounded text-xs font-mono overflow-x-auto no-scrollbar whitespace-nowrap touch-pan-x w-full sm:w-auto">
           <button
             onClick={() => setAdminTab('cms')}
-            className={`px-3 py-1.5 rounded flex items-center gap-1.5 transition-all cursor-pointer ${adminTab === 'cms' ? 'bg-[#C5A059] text-black font-bold' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
+            className={`px-3 py-1.5 rounded flex items-center gap-1.5 transition-all cursor-pointer shrink-0 min-h-[36px] sm:min-h-0 ${adminTab === 'cms' ? 'bg-[#C5A059] text-black font-bold' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
           >
             <Sliders size={14} /> Homepage CMS
           </button>
           <button
             onClick={() => setAdminTab('database')}
-            className={`px-3 py-1.5 rounded flex items-center gap-1.5 transition-all cursor-pointer ${adminTab === 'database' ? 'bg-[#C5A059] text-black font-bold' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
+            className={`px-3 py-1.5 rounded flex items-center gap-1.5 transition-all cursor-pointer shrink-0 min-h-[36px] sm:min-h-0 ${adminTab === 'database' ? 'bg-[#C5A059] text-black font-bold' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
           >
             <Database size={14} /> Banco de Dados
           </button>
           <button
             onClick={() => setAdminTab('users')}
-            className={`px-3 py-1.5 rounded flex items-center gap-1.5 transition-all cursor-pointer ${adminTab === 'users' ? 'bg-[#C5A059] text-black font-bold' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
+            className={`px-3 py-1.5 rounded flex items-center gap-1.5 transition-all cursor-pointer shrink-0 min-h-[36px] sm:min-h-0 ${adminTab === 'users' ? 'bg-[#C5A059] text-black font-bold' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
           >
             <Users size={14} /> Alunos & Assinaturas
           </button>
@@ -420,7 +420,7 @@ export default function SuperAdminDashboard({ currentAdminEmail }: SuperAdminDas
             <button
               onClick={carregarEstatisticasDB}
               disabled={loading}
-              className="px-4 py-2 bg-[#1E293B] hover:bg-[#2D3748] text-white border border-[#2D3748] text-xs font-mono rounded flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="w-full sm:w-auto px-4 py-2.5 bg-[#1E293B] hover:bg-[#2D3748] text-white border border-[#2D3748] text-xs font-mono rounded flex items-center justify-center gap-1.5 transition-colors cursor-pointer min-h-[44px]"
             >
               <RotateCcw size={13} className={loading ? "animate-spin" : ""} /> Testar Conexão Novamente
             </button>
@@ -436,7 +436,7 @@ export default function SuperAdminDashboard({ currentAdminEmail }: SuperAdminDas
           {/* Coluna Esquerda: Listagem e Filtro de Usuários */}
           <div className="lg:col-span-8 bg-[#0C0E12] border border-[#1E293B] p-5 rounded space-y-4">
             
-            <form onSubmit={handleSearchSubmit} className="flex gap-2">
+            <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row gap-2">
               <div className="flex-1 flex items-center gap-3 bg-[#0F172A] border border-[#1E293B] rounded px-3 py-2">
                 <Search size={16} className="text-[#64748B] shrink-0" />
                 <input
@@ -449,14 +449,14 @@ export default function SuperAdminDashboard({ currentAdminEmail }: SuperAdminDas
               </div>
               <button
                 type="submit"
-                className="px-4 py-2 bg-[#C5A059] hover:bg-[#B38F4B] text-black font-bold text-xs rounded transition-colors cursor-pointer"
+                className="w-full sm:w-auto px-4 py-2 bg-[#C5A059] hover:bg-[#B38F4B] text-black font-bold text-xs rounded transition-colors cursor-pointer min-h-[44px] flex items-center justify-center"
               >
                 Buscar
               </button>
             </form>
 
             <div className="overflow-x-auto">
-              <table className="min-w-full text-xs text-left">
+              <table className="min-w-[500px] w-full text-xs text-left">
                 <thead>
                   <tr className="border-b border-[#1E293B] text-[#64748B] uppercase tracking-wider font-mono text-[10px]">
                     <th className="py-2.5">E-mail do Aluno</th>

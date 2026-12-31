@@ -1,5 +1,5 @@
 // Service Worker PWA - TCU Auditor (Controle de Estudos)
-const CACHE_NAME = 'tcu-auditor-cache-v10-20261109';
+const CACHE_NAME = 'tcu-auditor-cache-v12-20261109';
 
 const STATIC_ASSETS = [
   '/',

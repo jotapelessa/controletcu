@@ -1,335 +1,232 @@
 {
-  "afo_dir_financeiro": {
-    "materiaId": "afo_dir_financeiro",
-    "materiaNome": "AFO e Direito Financeiro",
-    "sigla": "AFO",
-    "totalCards": 995,
-    "totalTopicosL2": 1,
-    "totalSubtopicosL3": 9,
-    "cardsDominados": 0,
-    "estabilidadeMediaDias": 0,
-    "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Orçamento Público - Conceito, Evolução e Princípios", "totalCards": 142, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Instrumentos Orçamentários: PPA, LDO e LOA", "totalCards": 138, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Receita Pública - Categorias, Classificações e Estágios", "totalCards": 125, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Despesa Pública - Classificações, Estágios e Execução", "totalCards": 130, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Créditos Adicionais (Suplementares, Especiais e Extraordinários)", "totalCards": 85, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. Restos a Pagar, DEA e Suprimento de Fundos", "totalCards": 75, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "07. Lei de Responsabilidade Fiscal (LRF) - Planejamento e Receita", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "08. Lei de Responsabilidade Fiscal (LRF) - Despesa, Pessoal e Dívida", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "09. Dívida Pública, Precatórios e Novo Regime Fiscal", "totalCards": 85, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+  "_meta": {
+    "source": "superflash_tcu_android",
+    "status": "awaiting_initial_sync",
+    "totalCards": 0,
+    "totalDecksL1": 0,
+    "totalDisciplinasL2": 17,
+    "totalSubtopicosL3": 0,
+    "updatedAt": 1762799500000
   },
   "controle_externo": {
     "materiaId": "controle_externo",
     "materiaNome": "Controle Externo",
     "sigla": "CEX",
-    "totalCards": 850,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 8,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Conceito, Tipos e Sistemas de Controle na CF/88", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Tribunal de Contas da União: Competências Constitucionais", "totalCards": 140, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Lei Orgânica do TCU (Lei 8.443/92) e Jurisdição", "totalCards": 135, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Regimento Interno do TCU: Órgãos e Funcionamento", "totalCards": 115, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Julgamento de Contas e Tomada de Contas Especial (TCE)", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. Fiscalização de Atos e Contratos e Sanções do TCU", "totalCards": 90, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "07. Recursos no Processo de Controle Externo", "totalCards": 80, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "08. Normas Internacionais das EFS (ISSAI / INTOSAI)", "totalCards": 60, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
-  },
-  "auditoria_gov": {
-    "materiaId": "auditoria_gov",
-    "materiaNome": "Auditoria Governamental",
-    "sigla": "AUD",
-    "totalCards": 620,
-    "totalTopicosL2": 1,
-    "totalSubtopicosL3": 6,
-    "cardsDominados": 0,
-    "estabilidadeMediaDias": 0,
-    "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Conceitos Básicos, Objetivos e Normas de Auditoria", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Planejamento de Auditoria e Matriz de Planejamento", "totalCards": 115, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Procedimentos e Técnicas de Obtenção de Evidências", "totalCards": 125, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Amostragem em Auditoria e Riscos", "totalCards": 95, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Matriz de Achados e Papéis de Trabalho", "totalCards": 90, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. Relatório de Auditoria e Monitoramento de Deliberações", "totalCards": 85, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "dir_constitucional": {
     "materiaId": "dir_constitucional",
     "materiaNome": "Direito Constitucional",
-    "sigla": "CON",
-    "totalCards": 920,
+    "sigla": "CONST",
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 8,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Direitos e Garantias Fundamentais (Art. 5º)", "totalCards": 160, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Direitos Sociais, Nacionalidade e Políticos", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Organização Político-Administrativa do Estado", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Poder Legislativo e Processo Legislativo", "totalCards": 140, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Fiscalização Contábil, Financeira e Orçamentária (Arts. 70-75)", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. Poder Executivo e Atribuições do Presidente", "totalCards": 95, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "07. Poder Judiciário e Funções Essenciais à Justiça", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "08. Controle de Constitucionalidade", "totalCards": 80, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "dir_administrativo": {
     "materiaId": "dir_administrativo",
     "materiaNome": "Direito Administrativo",
     "sigla": "ADM",
-    "totalCards": 980,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 9,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Princípios da Administração Pública", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Organização Administrativa (Direta e Indireta)", "totalCards": 125, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Atos Administrativos: Elementos, Atributos e Extinção", "totalCards": 135, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Licitações e Contratos (Nova Lei 14.133/21)", "totalCards": 180, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Agentes Públicos e Regime da Lei 8.112/90", "totalCards": 130, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. Poderes Administrativos", "totalCards": 85, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "07. Serviços Públicos e Concessões", "totalCards": 75, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "08. Responsabilidade Civil do Estado", "totalCards": 70, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "09. Improbidade Administrativa (Lei 8.429/92 atualizada)", "totalCards": 70, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
+  },
+  "auditoria_gov": {
+    "materiaId": "auditoria_gov",
+    "materiaNome": "Auditoria Governamental",
+    "sigla": "AUD",
+    "totalCards": 0,
+    "totalTopicosL2": 1,
+    "totalSubtopicosL3": 0,
+    "cardsDominados": 0,
+    "estabilidadeMediaDias": 0,
+    "dificuldadeMedia": 0,
+    "topicosL3": [],
+    "updatedAt": 1762799500000
+  },
+  "afo_dir_financeiro": {
+    "materiaId": "afo_dir_financeiro",
+    "materiaNome": "Administração Financeira e Orçamentária - AFO",
+    "sigla": "AFO",
+    "totalCards": 0,
+    "totalTopicosL2": 1,
+    "totalSubtopicosL3": 0,
+    "cardsDominados": 0,
+    "estabilidadeMediaDias": 0,
+    "dificuldadeMedia": 0,
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "contabilidade_publica": {
     "materiaId": "contabilidade_publica",
-    "materiaNome": "Contabilidade Pública (MCASP)",
+    "materiaNome": "Contabilidade Pública",
     "sigla": "CPB",
-    "totalCards": 720,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 6,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Visão Geral e Campo de Aplicação do MCASP", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Procedimentos Contábeis Orçamentários (PCO)", "totalCards": 140, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Procedimentos Contábeis Patrimoniais (PCP)", "totalCards": 135, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Plano de Contas Aplicado ao Setor Público (PCASP)", "totalCards": 130, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Demonstrações Contábeis Aplicadas ao Setor Público (DCASP)", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. SIAFI e Transações Típicas no Setor Público", "totalCards": 90, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "contabilidade_geral": {
     "materiaId": "contabilidade_geral",
     "materiaNome": "Contabilidade Geral",
     "sigla": "CGE",
-    "totalCards": 680,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 6,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Estrutura Conceitual Básica e Pronunciamentos CPC", "totalCards": 115, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Escrituração, Lançamentos e Razonetes", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Balanço Patrimonial: Ativo e Passivo", "totalCards": 130, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. DRE, DRA e Apuração do Resultado", "totalCards": 115, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Demonstração dos Fluxos de Caixa (DFC) e DVA", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. Análise das Demonstrações Contábeis e Índices", "totalCards": 100, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "analise_dados_ti": {
     "materiaId": "analise_dados_ti",
     "materiaNome": "Análise de Dados e TI",
     "sigla": "TI",
-    "totalCards": 740,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 6,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Banco de Dados Relacional e SQL", "totalCards": 140, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. NoSQL, Big Data e Data Warehousing", "totalCards": 125, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Mineração de Dados e Machine Learning", "totalCards": 130, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Visualização de Dados e BI (Power BI, Tableau)", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Governança de TI (COBIT, ITIL) e Segurança", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "06. LGPD e Gestão de Riscos Tecnológicos", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "economia_setor_p": {
     "materiaId": "economia_setor_p",
-    "materiaNome": "Economia e Finanças Públicas",
+    "materiaNome": "Economia do Setor Público",
     "sigla": "ECO",
-    "totalCards": 550,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 5,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Falhas de Mercado e Funções do Estado", "totalCards": 115, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Bens Públicos, Externalidades e Monopólios", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Teoria da Tributação e Eficiência", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Déficit e Dívida Pública", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Política Fiscal e Macroeconomia Aplicada", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "portugues_redacao": {
     "materiaId": "portugues_redacao",
     "materiaNome": "Língua Portuguesa",
     "sigla": "POR",
-    "totalCards": 580,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 5,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Interpretação de Texto e Coesão", "totalCards": 130, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Sintaxe do Período Simples e Composto", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Concordância, Regência e Crase", "totalCards": 130, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Pontuação e Ortografia", "totalCards": 100, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "05. Redação Oficial (Manual da Presidência)", "totalCards": 100, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "lingua_inglesa": {
     "materiaId": "lingua_inglesa",
     "materiaNome": "Língua Inglesa",
     "sigla": "ING",
-    "totalCards": 350,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 3,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Reading Comprehension & Textual Inference", "totalCards": 140, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Vocabulary in Context (Audit & Finance)", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Grammar Structures & Connectors", "totalCards": 100, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "raciocinio_logico": {
     "materiaId": "raciocinio_logico",
-    "materiaNome": "Raciocínio Lógico e Mat. Financeira",
+    "materiaNome": "Raciocínio Lógico e Quantitativo",
     "sigla": "RLM",
-    "totalCards": 480,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 4,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Lógica Proposicional e Equivalências", "totalCards": 140, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Lógica de Primeira Ordem e Argumentação", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Análise Combinatória e Probabilidade", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Matemática Financeira (Juros, Descontos, Fluxos)", "totalCards": 100, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "estatistica": {
     "materiaId": "estatistica",
     "materiaNome": "Estatística",
     "sigla": "EST",
-    "totalCards": 420,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 4,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Estatística Descritiva e Medidas de Dispersão", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Variáveis Aleatórias e Distribuições de Probabilidade", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Inferência Estatística e Testes de Hipóteses", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Regressão Linear Simples e Múltipla", "totalCards": 90, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "direito_civil": {
     "materiaId": "direito_civil",
     "materiaNome": "Direito Civil",
     "sigla": "CIV",
-    "totalCards": 460,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 4,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. LINDB e Teoria Geral do Direito Civil", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Pessoas Naturais, Jurídicas e Domicílio", "totalCards": 115, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Fatos Jurídicos, Negócio Jurídico e Prescrição", "totalCards": 125, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Obrigações, Contratos e Responsabilidade Civil", "totalCards": 110, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "direito_processual_civil": {
     "materiaId": "direito_processual_civil",
     "materiaNome": "Direito Processual Civil",
     "sigla": "CPC",
-    "totalCards": 490,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 4,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Princípios e Normas Fundamentais do CPC/15", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Jurisdição, Ação, Competência e Sujeitos", "totalCards": 125, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Atos Processuais, Prazos e Tutelas Provisórias", "totalCards": 125, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Provas, Sentença, Coisa Julgada e Recursos", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "direito_penal": {
     "materiaId": "direito_penal",
     "materiaNome": "Direito Penal",
     "sigla": "PEN",
-    "totalCards": 450,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 4,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Aplicação da Lei Penal e Teoria do Delito", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Fato Típico, Ilicitude e Culpabilidade", "totalCards": 120, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Penas, Extinção da Punibilidade e Prescrição", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Crimes Contra a Administração Pública (Arts. 312 a 327)", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   },
   "administracao_publica": {
     "materiaId": "administracao_publica",
     "materiaNome": "Administração Pública",
     "sigla": "PUB",
-    "totalCards": 410,
+    "totalCards": 0,
     "totalTopicosL2": 1,
-    "totalSubtopicosL3": 4,
+    "totalSubtopicosL3": 0,
     "cardsDominados": 0,
     "estabilidadeMediaDias": 0,
     "dificuldadeMedia": 0,
-    "topicosL3": [
-      { "topicoL3": "01. Modelos de Gestão Pública (Patrimonialista, Burocrático, Gerencial)", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "02. Governança Pública, Accountability e Transparência", "totalCards": 105, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "03. Gestão de Processos, Projetos e Riscos no Setor Público", "totalCards": 100, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 },
-      { "topicoL3": "04. Políticas Públicas: Ciclo, Formulação e Avaliação", "totalCards": 100, "cardsDominados": 0, "estabilidadeMediaDias": 0, "dificuldadeMedia": 0, "cardsRevisados": 0 }
-    ],
-    "updatedAt": 1731153600000
+    "topicosL3": [],
+    "updatedAt": 1762799500000
   }
 }

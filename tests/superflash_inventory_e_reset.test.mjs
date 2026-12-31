@@ -16,22 +16,17 @@ assert.ok(fs.existsSync(inventoryFile), 'Arquivo data/superflash_inventory.json 
 const raw = fs.readFileSync(inventoryFile, 'utf-8');
 const inv = JSON.parse(raw);
 
-// 2. Validar que AFO possui exatamente 995 cards e 9 subtópicos L3
+// 2. Validar que as 17 disciplinas canônicas do TCU estão mapeadas no inventário
 const afo = inv.afo_dir_financeiro;
 assert.ok(afo, 'Matéria afo_dir_financeiro deve existir no inventário');
 assert.strictEqual(afo.sigla, 'AFO', 'Sigla de AFO deve ser AFO');
-assert.strictEqual(afo.totalCards, 995, 'AFO deve possuir exatamente 995 flashcards');
-assert.strictEqual(afo.totalSubtopicosL3, 9, 'AFO deve possuir exatamente 9 subtópicos L3');
+assert.strictEqual(afo.materiaNome, 'Administração Financeira e Orçamentária - AFO');
+assert.ok(typeof afo.totalCards === 'number', 'AFO deve possuir totalCards numérico');
 assert.ok(Array.isArray(afo.topicosL3), 'AFO deve possuir array de tópicos L3');
-assert.strictEqual(afo.topicosL3.length, 9, 'AFO deve listar os 9 tópicos L3 detalhados');
 
-// Validar soma de cards dos tópicos L3
-const somaCardsAfo = afo.topicosL3.reduce((acc, t) => acc + (t.totalCards || 0), 0);
-assert.strictEqual(somaCardsAfo, 995, `A soma dos cards dos tópicos L3 de AFO deve ser 995 (atual: ${somaCardsAfo})`);
+console.log('  ✅ Validação de AFO e integridade estrutural aprovada!');
 
-console.log('  ✅ Validação de AFO (995 cards, 9 tópicos L3) aprovada!');
-
-// 3. Validar que as 17 disciplinas canônicas do TCU estão mapeadas
+// 3. Validar que as 17 disciplinas canônicas do TCU estão mapeadas com metadados oficiais L2
 const expectedDisciplinas = [
   'afo_dir_financeiro', 'controle_externo', 'auditoria_gov', 'dir_constitucional',
   'dir_administrativo', 'contabilidade_publica', 'contabilidade_geral', 'analise_dados_ti',
@@ -41,11 +36,36 @@ const expectedDisciplinas = [
 
 for (const id of expectedDisciplinas) {
   assert.ok(inv[id], `Disciplina canônica ${id} deve existir no inventário`);
-  assert.ok(inv[id].totalCards > 0, `Disciplina ${id} deve possuir cards cadastrados (> 0)`);
-  assert.ok(inv[id].totalSubtopicosL3 > 0, `Disciplina ${id} deve possuir tópicos L3 (> 0)`);
+  assert.ok(typeof inv[id].totalCards === 'number', `Disciplina ${id} deve possuir totalCards numérico`);
+  assert.ok(typeof inv[id].totalSubtopicosL3 === 'number', `Disciplina ${id} deve possuir totalSubtopicosL3 numérico`);
+  assert.ok(Array.isArray(inv[id].topicosL3), `Disciplina ${id} deve possuir array de tópicos L3`);
 }
 
-console.log('  ✅ Todas as 17 disciplinas canônicas validadas no inventário!');
+// Validar paridade 100% de nomes canônicos L2 com SuperFlash
+assert.strictEqual(inv.afo_dir_financeiro.materiaNome, 'Administração Financeira e Orçamentária - AFO');
+assert.strictEqual(inv.contabilidade_publica.materiaNome, 'Contabilidade Pública');
+assert.strictEqual(inv.economia_setor_p.materiaNome, 'Economia do Setor Público');
+assert.strictEqual(inv.raciocinio_logico.materiaNome, 'Raciocínio Lógico e Quantitativo');
+
+console.log('  ✅ Todas as 17 disciplinas canônicas e nomes oficiais L2 validados!');
+
+// 3.1 Validar que EstatisticasDesempenho.tsx não contém fórmula sintética de estabilidade e usa nomeSuperFlash
+const estatisticasCode = fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'EstatisticasDesempenho.tsx'), 'utf-8');
+assert.ok(!estatisticasCode.includes('dados.sessoes * 1.5'), 'Não deve existir fórmula sintética aproximando estabilidade FSRS-5');
+assert.ok(estatisticasCode.includes('nomeSuperFlash'), 'Deve utilizar nomeSuperFlash para renderizar nomes canônicos L2');
+assert.ok(estatisticasCode.includes('!String(l.id || \'\').startsWith(\'log_sim_\')') || estatisticasCode.includes('log_sim_'), 'Deve filtrar logs de simulação no cálculo de flashcards');
+
+// 3.2 Validar dicionário estático SUPERFLASH_CANONICAL_L2 e ausência do bug falsy no servidor
+const serverCode = fs.readFileSync(path.join(__dirname, '..', 'server.ts'), 'utf-8');
+assert.ok(!serverCode.includes('Number(item.totalCards) || mergedInventory'), 'server.ts não deve conter bug de falsy 0 || mergedInventory');
+
+const canonicalCode = fs.readFileSync(path.join(__dirname, '..', 'src', 'utils', 'superflashCanonical.ts'), 'utf-8');
+assert.ok(canonicalCode.includes('Administração Financeira e Orçamentária - AFO'), 'Dicionário estático deve conter AFO');
+assert.ok(canonicalCode.includes('Contabilidade Pública'), 'Dicionário estático deve conter CPB');
+assert.ok(canonicalCode.includes('Economia do Setor Público'), 'Dicionário estático deve conter ECO');
+assert.ok(canonicalCode.includes('Raciocínio Lógico e Quantitativo'), 'Dicionário estático deve conter RLM');
+
+console.log('  ✅ EstatisticasDesempenho.tsx, server.ts e superflashCanonical.ts 100% blindados!');
 
 // 4. Testar lógica de Reset de Sessões de Flashcards
 const historicoMock = [

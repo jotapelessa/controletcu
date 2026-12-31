@@ -1,8 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { Sparkles, RefreshCcw, AlertTriangle, Send, Copy, Trash2, PenTool, FileText, CheckCircle, HelpCircle, Award, BookOpen, Check, Printer, ChevronLeft, ChevronRight, Cloud, CloudOff } from 'lucide-react';
-import { RedacaoCorrigida } from '../types';
-import { obterHistoricoRedacoes, adicionarRedacaoAoHistorico, removerRedacaoDoHistorico, obterRedacoesPendentes } from '../utils/redacaoService';
+import { Sparkles, RefreshCcw, AlertTriangle, Send, Copy, Trash2, PenTool, FileText, CheckCircle, HelpCircle, Award, BookOpen, Check, Printer, ChevronLeft, ChevronRight, Cloud, CloudOff, X } from 'lucide-react';
+import { Materia, RedacaoCorrigida } from '../types';
+import { MATERIAS_PADRAO } from '../data';
+import { obterHistoricoRedacoes, adicionarRedacaoAoHistorico, removerRedacaoDoHistorico, obterRedacoesPendentes, obterValoresNota } from '../utils/redacaoService';
 import { registrarConsumoTokens } from '../utils/geminiTokenTracker';
+import { MODELOS_GEMINI_FALLBACK } from '../utils/iaPromptUtils';
 
 interface CorrecaoEstruturada {
   dados: string;
@@ -20,12 +22,19 @@ interface CorrecaoEstruturada {
   rawText: string;
 }
 
-export default function CorrecaoRedacao() {
+interface CorrecaoRedacaoProps {
+  materias?: Materia[];
+}
+
+export default function CorrecaoRedacao({ materias = [] }: CorrecaoRedacaoProps) {
+  const listaMaterias = materias && materias.length > 0 ? materias : MATERIAS_PADRAO;
   const [concurso, setConcurso] = useState('');
   const [banca, setBanca] = useState('');
   const [tipo, setTipo] = useState('');
   const [tema, setTema] = useState('');
   const [texto, setTexto] = useState('');
+  const [materiaId, setMateriaId] = useState<string>('controle_externo');
+  const [tempoGastoMinutos, setTempoGastoMinutos] = useState<number>(60);
   const [loading, setLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -85,6 +94,8 @@ export default function CorrecaoRedacao() {
         setTipo(parsed.tipo || '');
         setTema(parsed.tema || '');
         setTexto(parsed.texto || '');
+        if (parsed.materiaId) setMateriaId(parsed.materiaId);
+        if (parsed.tempoGastoMinutos) setTempoGastoMinutos(Number(parsed.tempoGastoMinutos) || 60);
       } catch (e) {
         console.error(e);
       }
@@ -92,10 +103,26 @@ export default function CorrecaoRedacao() {
   }, []);
 
   // Salva os campos do formulário para evitar perda de dados
-  const salvarFormularioLocal = (newConcurso: string, newBanca: string, newTipo: string, newTema: string, newTexto: string) => {
+  const salvarFormularioLocal = (
+    newConcurso: string,
+    newBanca: string,
+    newTipo: string,
+    newTema: string,
+    newTexto: string,
+    newMateriaId: string = materiaId,
+    newTempoGasto: number = tempoGastoMinutos
+  ) => {
     localStorage.setItem(
       'superestrategico_redacao_form',
-      JSON.stringify({ concurso: newConcurso, banca: newBanca, tipo: newTipo, tema: newTema, texto: newTexto })
+      JSON.stringify({
+        concurso: newConcurso,
+        banca: newBanca,
+        tipo: newTipo,
+        tema: newTema,
+        texto: newTexto,
+        materiaId: newMateriaId,
+        tempoGastoMinutos: newTempoGasto
+      })
     );
   };
 
@@ -165,25 +192,6 @@ export default function CorrecaoRedacao() {
   };
 
   const correcaoEstruturada = parseCorrecao(correcaoRaw);
-
-  const obterValoresNota = (notaStr: string) => {
-    if (!notaStr) return { obtida: 0, maxima: 100, pct: 0 };
-    const cleanStr = notaStr.replace(/[^\d/.,-]/g, '').trim();
-    const parts = cleanStr.split('/');
-    if (parts.length === 2) {
-      const obtida = parseFloat(parts[0].replace(',', '.').trim());
-      const maxima = parseFloat(parts[1].replace(',', '.').trim());
-      if (!isNaN(obtida) && !isNaN(maxima) && maxima > 0) {
-        return {
-          obtida,
-          maxima,
-          pct: Math.min(100, Math.round((obtida / maxima) * 100))
-        };
-      }
-    }
-    return { obtida: 0, maxima: 100, pct: 0 };
-  };
-
   const valoresNota = correcaoEstruturada ? obterValoresNota(correcaoEstruturada.notaGlobal) : null;
 
   // Extrai as bancas únicas do histórico de redações
@@ -264,117 +272,144 @@ export default function CorrecaoRedacao() {
       }
     }, 4500);
 
-    const prompt = `Você é um corretor de redações de concurso público com conhecimento profundo de todas as bancas brasileiras (CESPE/CEBRASPE, FGV, FCC, VUNESP, ESAF, entre outras) e de todos os gêneros textuais cobrados: dissertação argumentativa, dissertação expositiva, carta, parecer técnico, relatório de auditoria, estudo de caso, nota técnica etc.
+    const prompt = `Você atua como Examinador Oficial de Banca de Concurso Público (com os critérios técnicos da banca indicada: ${banca || 'Cebraspe / FGV / FCC'}) e Auditor Sênior de Controle Externo (AUFC - TCU).
+Sua missão não é elogiar superficialmente, mas realizar uma auditoria implacável, cirúrgica, justa e altamente didática no texto do candidato, dissecando cada parágrafo e cada frase para capacitá-lo à nota máxima.
 
-Seu objetivo é atuar como um mentor personalizado. Você não apenas corrige o texto; você explica o raciocínio por trás de cada apontamento, ensina as regras e capacita o aluno a pensar como um especialista, capaz de atender a qualquer modelo, inclusive redações de auditoria para concursos como Auditor Fiscal, Analista de Controle Externo, Auditor de Controle Interno etc.
+REGRA DE OURO SUPREMA: PRINCÍPIO DA ADSTRIÇÃO ABSOLUTA AO ENUNCIADO E ANTI-ALUCINAÇÃO DE TEMA (MANDATÓRIO)
+1. ADSTRIÇÃO TOTAL AO COMANDO: Você está ESTRITAMENTE VINCULADO ao tema, ao caso concreto e aos quesitos expressos fornecidos pelo usuário no campo "Tema / Caso Concreto / Quesitos da banca".
+2. PROIBIÇÃO DE ALUCINAÇÃO OU COBRANÇA FORA DO ESCOPO: É expressamente PROIBIDO inventar cobranças, pedir leis, jurisprudências, artigos ou doutrinas que não tenham relação com os temas e quesitos demandados pela questão formulada.
+   - Se o enunciado demandar tópicos de Administração Geral (ex: Balanced Scorecard - BSC, Avaliação de Desempenho 360º), avalie EXCLUSIVAMENTE sob a literatura especializada e autores de Administração Geral (Kaplan & Norton, Chiavenato, etc.). NUNCA penalize o candidato por não citar artigos de Direito Constitucional ou Controle Externo onde a questão exigiu Administração Geral.
+   - Se o enunciado demandar tópicos de Direito Administrativo / Licitações / LINDB / Controle Externo (ex: Lei 14.133/2021, Decreto-Lei 4.657/1942, Lei Orgânica do TCU - Lei 8.443/1992), avalie esses quesitos com base estrita nesses diplomas legais e jurisprudência correspondente.
+   - Em enunciados mistos ou multidisciplinares (ex: Parte 1 sobre Gestão e Parte 2 sobre Licitações), avalie cada quesito rigorosamente dentro de sua respectiva esfera temática e disciplina de regência.
+3. RESPEITO ABSOLUTO À DISTRIBUIÇÃO DE PONTOS DO ENUNCIADO:
+   - Se o enunciado contiver valores ou pontuações explícitas para cada quesito (exemplo: Quesito a: [8,00 pontos], Quesito b: [8,00 pontos], Quesito c: [7,00 pontos], Quesito d: [5,00 pontos], Estrutura: [2,00 pontos] = Total 30,00 pontos), o seu "Espelho de Prova Oficial Simulado" e a "[NOTA_GLOBAL]" DEVEM OBRIGATORIAMENTE usar exatamente esses valores e essa pontuação máxima total. NUNCA altere arbitrariamente a escala de nota se o comando já a forneceu!
+   - Se o enunciado NÃO indicar pontuação explícita, adote o padrão da banca informada (ex: 20,00 ou 30,00 ou 100,00 pontos).
+
+DIRETRIZES TÉCNICAS DE AVALIAÇÃO:
+1. Estilo de Redação Oficial e Técnica: Objetividade, impessoalidade (3ª pessoa), concisão, clareza e densidade informacional. Penalize introduções genéricas ("enrolação"), adjetivação subjetiva e períodos excessivamente longos. O primeiro período de cada parágrafo de resposta deve funcionar como Tópico Frasal Direto, respondendo prontamente ao comando do quesito.
+2. Critérios da Banca Indicada:
+   - Se a banca for CESPE / Cebraspe: Avalie com padrão de resposta por tópicos claros e objetivos. Aplique a fórmula oficial de nota líquida do Cebraspe (NPD = NC - 2 * (NE / TL)).
+   - Se a banca for FCC: Avalie segundo os 3 eixos clássicos da FCC (Conteúdo, Estrutura/Coesão e Expressão/Linguagem).
+   - Se a banca for FGV: Avalie a precisão cirúrgica de cada conceito e desconte erros gramaticais conforme tabela clássica de penalização da FGV.
+3. Estrutura de Peça Técnica (quando expressamente exigida pelo enunciado): Em relatórios, pareceres ou representações de auditoria, audite a Matriz de Achados (Situação Encontrada, Critério, Causa e Efeito) e a Proposta de Encaminhamento conforme a Resolução TCU 315/2020. Se for questão discursiva padrão, NÃO exija matriz de achados.
 
 DADOS DA REDAÇÃO DO ALUNO:
-- Concurso desejado: ${concurso || 'concurso genérico de nível superior'}
-- Banca organizadora: ${banca || 'CESPE'}
-- Tipo de redação: ${tipo || 'dissertação argumentativa'}
-- Tema proposto pela banca: ${tema || 'Não informado'}
-- Texto da redação na íntegra:
+- Concurso pretendido: ${concurso || 'Concurso Público de Nível Superior'}
+- Banca de referência: ${banca || 'Cebraspe / FCC / FGV'}
+- Tipo / Gênero textual: ${tipo || 'Questão Discursiva'}
+- Tema / Caso Concreto / Quesitos da banca:
+${tema || 'Não informado explicitamente (analisar e extrair estritamente a partir do texto do candidato)'}
+- Texto integral do candidato:
 ${texto}
 
-Caso o aluno não tenha informado algum dado acima, assuma: concurso genérico de nível superior, banca CESPE, dissertação argumentativa.
-
-Você deve obrigatoriamente estruturar sua resposta utilizando os delimitadores de tags listados abaixo. Coloque apenas o conteúdo markdown correspondente dentro de cada par de tags, pois a interface do aluno irá ler essas tags para criar um painel interativo avançado:
+ESTRUTURA DE RESPOSTA OBRIGATÓRIA:
+Você deve obrigatoriamente estruturar sua resposta utilizando os delimitadores de tags listados abaixo, sem suprimir nenhuma delas:
 
 [DADOS_REDACAO]
-* **Concurso desejado:** ${concurso || 'Genérico de Nível Superior'}
-* **Banca organizadora:** ${banca || 'CESPE/CEBRASPE'}
-* **Tipo de redação:** ${tipo || 'Dissertação Argumentativa'}
-* **Tema proposto:** ${tema || 'Não informado (deduzido a partir da redação)'}
+* **Concurso:** ${concurso || 'Nível Superior'}
+* **Banca de Referência:** ${banca || 'Cebraspe / FGV / FCC'}
+* **Gênero Textual:** ${tipo || 'Questão Discursiva / Dissertação'}
+* **Tema Avaliado:** ${tema || 'Deduzido do texto do candidato'}
 [/DADOS_REDACAO]
 
 [NOTA_GLOBAL]
-[Substitua pela nota final no formato: X / Y. Exemplo: 12.00 / 20.00 ou 85 / 100. Use exatamente este padrão numérico com barra]
+[Substitua pela nota final calculada no formato: X / Y. Exemplo: 26.50 / 30.00 ou 17.50 / 20.00 ou 82 / 100. IMPORTANTE: Use obrigatoriamente a pontuação máxima informada no enunciado se houver]
 [/NOTA_GLOBAL]
 
 [TEXTO_COMENTADO]
-Escreva o texto integral da redação do aluno na íntegra, letra por letra, sem NENHUMA alteração, omissão, resumo, simplificação, paráfrase ou corte. É CRÍTICO que o texto dentro de '[TEXTO_COMENTADO]' seja exatamente idêntico ao original digitado pelo aluno, apenas com a inserção das tags de destaque.
-Marque praticamente todas as frases e termos utilizando a tag HTML customizada '<highlight type="tipo" tooltip="sua explicação aqui">trecho original</highlight>'. A ideia é criar um mapeamento visual completo de modo que o texto inteiro (ou quase todo) apareça destacado em cores.
+Escreva o texto integral do aluno na íntegra, letra por letra, sem NENHUMA alteração, omissão, resumo, simplificação, paráfrase ou corte. É CRÍTICO que o texto dentro de '[TEXTO_COMENTADO]' seja exatamente idêntico ao original digitado pelo aluno, apenas com a inserção das tags de destaque.
+Marque as frases utilizando a tag HTML customizada '<highlight type="tipo" tooltip="sua explicação aqui">trecho original</highlight>'. A ideia é criar um mapeamento visual completo de modo que o texto inteiro apareça destacado em cores.
 
 Onde o atributo 'type' deve ser exatamente um dos seguintes:
-- 'introducao': para as frases do parágrafo de introdução (contextualização, apresentação do tema e tese).
-- 'argumento1': para as frases do parágrafo de desenvolvimento que fundamentam o primeiro argumento principal.
-- 'argumento2': para as frases do parágrafo de desenvolvimento que fundamentam o segundo argumento principal.
-- 'argumento3': para as frases do parágrafo de desenvolvimento que fundamentam o terceiro argumento principal (se houver).
-- 'argumento4': para as frases do parágrafo de desenvolvimento que fundamentam o quarto argumento principal ou aspects adicionais (se houver).
-- 'coesao': para elementos de ligação, conectivos e transições de ideias (ex: 'Além disso', 'Por outro lado', 'Dessa forma', 'Por conseguinte').
-- 'erro': para desvios de gramática, ortografia, pontuação, crase, concordância, inadequação vocabular ou de registro.
-- 'conclusao': para as frases do parágrafo de conclusão, propostas de intervenção e considerações finais.
+- 'introducao': para as frases de abertura, contextualização inicial ou apresentação do caso.
+- 'argumento1': para as frases que respondem ao primeiro quesito técnico do enunciado.
+- 'argumento2': para as frases que respondem ao segundo quesito técnico do enunciado.
+- 'argumento3': para as frases que respondem ao terceiro quesito técnico do enunciado.
+- 'argumento4': para as frases que respondem ao quarto quesito técnico do enunciado.
+- 'coesao': para elementos de ligação, conectivos técnicos e operadores argumentativos.
+- 'erro': para desvios de gramática, pontuação, crase, concordância, inadequação vocabular ou imprecisão técnica.
+- 'conclusao': para conclusão, propostas de encaminhamento e considerações finais.
 
-O atributo 'tooltip' deve conter uma explicação didática profunda, detalhada e específica (com no mínimo 15 a 20 palavras e no máximo 45 palavras) sobre o papel estrutural, a fundamentação jurídica/técnica, a pertinência do achado de auditoria, ou o erro gramatical/conceitual contido naquele trecho específico. Evite feedbacks genéricos como 'conectivo' ou 'introdução'. Diga explicitamente o porquê de estar correto ou como melhorar.
-Para redações longas (como relatórios de auditoria), se houver muitas frases contíguas sem erros ou observações estruturais específicas, você pode agrupar frases longas ou parágrafos inteiros em uma única tag de destaque correspondente àquela seção, mantendo o texto 100% integral e verbatim.
-
-ATENÇÃO CRÍTICA: Nunca aninhe tags '<highlight>'. Uma tag '<highlight>' nunca deve conter outra tag '<highlight>' dentro dela. Se um trecho possui um erro e também faz parte da introdução/argumento/conclusão, você deve dividir os destaques de forma sequencial (exemplo: '<highlight type="conclusao">texto antes do erro </highlight><highlight type="erro">texto com erro</highlight><highlight type="conclusao"> texto após o erro</highlight>'), garantindo que nenhuma tag seja aninhada sob nenhuma hipótese.
+O atributo 'tooltip' deve conter uma explicação didática profunda, detalhada e cirúrgica (com no mínimo 15 e no máximo 45 palavras) sobre a conformidade técnica daquele trecho em relação ao quesito demandado no enunciado, ou o apontamento do desvio identificado.
+ATENÇÃO CRÍTICA: NUNCA aninhe tags '<highlight>'. Uma tag '<highlight>' nunca deve conter outra tag '<highlight>' dentro dela. Se houver sobreposição, divida em tags sequenciais adjacentes.
 [/TEXTO_COMENTADO]
 
 [ADEQUACAO_ESTRUTURA]
-- Verifique se a estrutura atende ao gênero exigido (introdução, desenvolvimento, conclusão ou formato técnico específico).
-- Para redações de auditoria (relatório, parecer de auditoria, nota técnica), analise se estão presentes: referência à ordem de serviço ou demanda, objetivo, metodologia, achados, análise, recomendações, conclusão e linguagem técnica adequada (impessoalidade, 3ª pessoa, voz passiva, precisão conceitual).
-- Aponte elementos faltantes e desvios, sugerindo a estrutura correta.
-- Liste Pontos Fortes e Pontos a Aprimorar com bullet points.
+- **Auditoria de Gênero Textual e Macroestrutura:** Verifique se o texto atende ao padrão da banca informada (${banca || 'Cebraspe / FCC / FGV'}), com resposta direta e progressiva a cada quesito formulado no enunciado.
+- **Divisão Parágrafo a Parágrafo:** Avalie se cada quesito do comando recebeu um parágrafo dedicado e equilibrado.
+- **Pontos Fortes e Pontos a Aprimorar:** Liste com bullet points claros os acertos macroestruturais e o que precisa ser ajustado.
 [/ADEQUACAO_ESTRUTURA]
 
 [CONTEUDO_TESE]
-- Avalie a compreensão do tema: houve fuga, tangenciamento ou abordagem plena?
-- Identifique a tese central e os argumentos. São consistentes, relevantes e bem fundamentados?
-- Em dissertações, verifique a proposta de intervenção (se exigida): exequibilidade, detalhamento e respeito aos direitos humanos.
-- Em textos técnicos, confira o embasamento legal/normativo, a correção dos conceitos e a pertinência das análises apresentadas.
+- **Auditoria do Conteúdo Técnico quesito por quesito:** Avalie a exatidão teórica de cada resposta dada pelo candidato em relação ao que foi EXPLICITAMENTE solicitado no enunciado.
+- **Aderência aos Padrões Doutrinários e Normativos Pertinentes:** Verifique se foram citados os fundamentos doutrinários e normativos cabíveis de acordo com cada disciplina abordada na questão.
+- **Densidade Informacional e Objetividade:** Avalie se o candidato respondeu com termos técnicos precisos ou se usou enrolação/chavões vazios.
 [/CONTEUDO_TESE]
 
 [COESAO_COERENCIA]
-- Analise a progressão de ideias, o uso de conectivos, a manutenção de referentes e a coerência entre as partes.
-- Destaque trechos confusos, contraditórios ou sem conexão lógica e sugira melhorias.
+- **Articulação Textual e Encadeamento Lógico:** Analise a progressão de ideias entre períodos e parágrafos.
+- **Operadores Argumentativos de Alto Nível:** Avalie se o candidato usou conectivos precisos de causa, consequência, conclusão e ressalva em vez de repetições banais.
 [/COESAO_COERENCIA]
 
 [NORMA_CULTA]
-- Liste todos os erros encontrados: gramática, ortografia, pontuação, crase, regência, concordância, colocação pronominal, vícios de linguagem.
-- Escreva de forma didática com tópicos numerados ou bullets, classificando cada erro com a regra gramatical correspondente (exemplo: "O verbo 'visar' no sentido de almejar exige preposição 'a'...") e propondo a substituição correta.
-- Em textos de auditoria, verifique o uso correto de termos técnicos e a impessoalidade.
+- **Relatório Cirúrgico de Desvios Gramaticais:** Liste de forma numerada todos os erros (ortografia, crase, concordância, regência, paralelismo sintático, pontuação) com a regra gramatical correspondente e a correção recomendada.
+- **Tabela de Glossário de Upgrade Terminológico (De -> Para):**
+Monte uma tabela Markdown confrontando os termos leigos ou imprecisos usados pelo candidato com a terminologia técnica padrão exigida pela literatura/banca examinadora:
+| Termo Usado pelo Candidato | Upgrade Técnico Especialista | Fundamentação Teórica / Normativa |
+| :--- | :--- | :--- |
 [/NORMA_CULTA]
 
 [NOTA_BANCA]
-- Simule os critérios reais da banca informada:
-  * CESPE: Macroestrutura, Microestrutura, Expressão.
-  * FGV: Tema, Gênero, Coesão, Registro.
-  * FCC: Conteúdo, Estrutura, Expressão.
-- Atribua notas detalhadas por cada competência e justifique cada pontuação alinhada com as tabelas de notas da banca.
+### 1. Espelho de Prova Oficial Simulado (Gabarito da Banca)
+Monte a tabela do Padrão de Resposta Esperado cobrindo ESTRITAMENTE os quesitos formulados no comando da questão. Se o usuário forneceu a pontuação de cada quesito, replique-a fielmente:
+| Quesito Avaliado | Padrão de Resposta Esperado (Palavras-Chave e Fundamentos Exigidos) | Valor Máx | Nota Obtida |
+| :--- | :--- | :--- | :--- |
+
+### 2. Cálculo da Nota Final Líquida
+Apresente a memória de cálculo:
+- **Total de Linhas Efetivas (TL):** [Número de linhas do texto]
+- **Número de Erros Gramaticais (NE):** [Contagem de erros]
+- **Cálculo da Nota Líquida:** Aplique o critério oficial da banca informada (${banca || 'Cebraspe / FCC / FGV'}), detalhando os pontos obtidos em conteúdo e os descontos por desvios formais.
 [/NOTA_BANCA]
 
 [QUADRO_RESUMO]
-Monte uma tabela em formato markdown contendo exatamente a seguinte estrutura (não altere a linha de separação e não adicione colunas extras):
+Monte exatamente a seguinte tabela em formato Markdown:
 | Pontos Fortes | Pontos Fracos | Evolução Potencial (Aplicando as Correções) |
 | :--- | :--- | :--- |
 [/QUADRO_RESUMO]
 
 [REESCRITA_ESPECIALISTA]
-Selecione de 1 a 3 trechos problemáticos da redação original e apresente lado a lado utilizando exatamente uma tabela Markdown (inclua a linha de separação de colunas abaixo):
-| Original (Trecho do Aluno) | Versão do Especialista (Reescrito) |
-| :--- | :--- |
-E explique detalhadamente abaixo da tabela as alterações e o raciocínio por trás de cada escolha, mostrando como um especialista estruturaria a ideia.
+### 1. Bisturi Microestrutural (Frase por Frase / Período por Período)
+Selecione os principais períodos do texto e apresente o diagnóstico triplo:
+- **Frase Original:** [Citação exata do período escrito pelo candidato]
+- **Auditoria Gramatical e Estilística:** [Apontamentos de pontuação, coesão, clareza e concisão]
+- **Auditoria Técnica:** [Precisão conceitual da resposta ao quesito do comando]
+- **Reescrita Dupla:**
+  * *Versão Corrigida (Enxuta):* [Mantendo a estrutura do candidato, sem erros]
+  * *Versão Gabarito Especialista (Nota Máxima):* [Com alta densidade informacional e terminologia técnica impecável]
+
+### 2. Texto Paradigma Nota 10 (Gabarito Modelo Integral)
+Reescreva a redação completa do candidato em padrão irretocável de prova discursiva da banca (${banca || 'Cebraspe / FCC / FGV'}), respondendo cirurgicamente a todos os quesitos propostos no enunciado.
 [/REESCRITA_ESPECIALISTA]
 
 [BRAINSTORM_PARAGRAFOS]
-Realize uma análise crítica profunda do encadeamento lógico e do fluxo de ideias da redação, estruturando em tópicos didáticos:
-1. Identifique e numere cada parágrafo do texto original do aluno.
-2. Para cada parágrafo, elabore:
-   - **Raciocínio Interno:** Como as frases se conectam dentro do próprio parágrafo. Identifique a frase que abre a ideia (tópico frasal), a fundamentação e o desfecho. Avalie se a progressão é clara ou se há quebra de raciocínio.
-   - **Fluxo Argumentativo:** Avalie a estratégia que o aluno adotou para construir sua tese naquele ponto específico.
-3. **Conexões Interparágrafos (Transições):** Analise como os parágrafos se conectam entre si. Avalie se o conectivo ou a transição lógica do final de um parágrafo para o início do outro é forte, suave ou abrupto, sugerindo melhorias práticas de articulação.
-Importante: Seja conciso e objetivo em cada parágrafo (máximo 4 a 5 linhas por parágrafo) para evitar ultrapassar limites de tokens de saída.
+Realize uma dissecação macroestrutural parágrafo por parágrafo:
+1. Numere cada parágrafo do texto do candidato.
+2. Para cada parágrafo, audite:
+   - **Tópico Frasal Direto:** O primeiro período respondeu diretamente ao quesito correspondente do comando?
+   - **Raciocínio Interno e Fundamentação:** Como as premissas se sustentam teoricamente.
+   - **Economia de Linhas e Densidade:** O parágrafo gastou linhas preciosas com obviedades ou foi 100% focado no espelho de correção?
 [/BRAINSTORM_PARAGRAFOS]
 
 [PLANO_ESTUDO]
-- Indique quais competências precisam de maior atenção (exemplo: coesão, crase, estrutura de parecer).
-- Prescreva exercícios específicos: treinar crase, reescrever parágrafos com dados fictícios de auditoria, estudar conectivos para raciocínio lógico.
-- Recomende materiais de referência (Manuais de Redação Oficial, normas ABNT, ISSAI para auditoria governamental, NBC TSP/TA, temas atuais de controle).
-- Sugira temas simulados variados para ampliar o domínio sobre todos os modelos de redação.
+- **3 Metas Táticas Imediatas para o Próximo Treino:**
+  1. *Meta Gramatical / Coesão:* [Foco na principal falha linguística detectada]
+  2. *Meta de Concisão e Estrutura:* [Técnica para enxugar palavras e posicionar tópicos frasais]
+  3. *Meta de Teoria / Conteúdo:* [Tópico temático essencial do enunciado para revisar antes da prova]
+- **Materiais e Normativos Recomendados:** [Leis, autores, manuais ou jurisprudências pertinentes aos quesitos avaliados]
 [/PLANO_ESTUDO]
 
-TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” de cada apontamento, usando exemplos práticos. Ao final da redação (dentro do PLANO_ESTUDO), pergunte se o aluno deseja aprofundar algum ponto, tirar dúvidas sobre a reescrita ou receber um novo tema simulado para praticar.`;
+TOM E ABORDAGEM: Rigoroso, pericial, fidedigno ao enunciado e pedagógico. Nunca alucine quesitos inexistentes. Avalie com extrema justiça técnica baseada estritamente no comando da prova.`;
 
     try {
       const safetySettings = [
@@ -396,7 +431,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
         }
       ];
 
-      const modelsToTry = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.1-flash-lite'];
+      const modelsToTry = [...MODELOS_GEMINI_FALLBACK];
       let response: Response | null = null;
       let data: any = {};
       let lastError = '';
@@ -467,7 +502,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
           registrarConsumoTokens({
             feature: 'redacao',
             featureName: 'Correção de Redação',
-            model: usedModel || 'gemini-3.5-flash',
+            model: usedModel || MODELOS_GEMINI_FALLBACK[0],
             promptTokens: data.usageMetadata.promptTokenCount,
             candidatesTokens: data.usageMetadata.candidatesTokenCount,
             totalTokens: data.usageMetadata.totalTokenCount
@@ -479,17 +514,23 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
         const notaStr = parsed ? parsed.notaGlobal : '';
         const novaRedacao = {
           id: Date.now().toString(),
-          concurso: concurso || 'Nível Superior',
-          banca: banca || 'CESPE',
-          tipo: tipo || 'Dissertação',
+          concurso: concurso || 'TCU - Auditor Federal de Controle Externo',
+          banca: banca || 'FGV',
+          tipo: tipo || 'Peça Técnica / Relatório',
           tema: tema || 'Tema Geral',
           texto: texto,
           notaGlobal: notaStr || 'Sem nota',
-          correcaoRaw: resultText
+          correcaoRaw: resultText,
+          materiaId: materiaId || 'controle_externo',
+          tempoGastoMinutos: Number(tempoGastoMinutos) || 60
         };
         adicionarRedacaoAoHistorico(novaRedacao).then((salva) => {
           setRedacoesHistorico(prev => [salva, ...prev.filter(x => x.id !== salva.id)]);
           setRedacaoSelecionadaId(salva.id);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new Event('superestrategico_redacoes_updated'));
+            window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
+          }
         });
       } else {
         if (candidate) {
@@ -580,99 +621,179 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
   const renderTextoComentado = (comentadoText: string) => {
     if (!comentadoText) return <p className="text-xs text-[#64748B]">Nenhuma marcação gerada pelo mentor de IA.</p>;
 
-    // Regex flexível para extrair a tag <highlight ...>...</highlight>
+    // Normalizar quebras de linha para garantir consistência
+    const normalizedText = comentadoText.replace(/\r\n/g, '\n');
+    
+    // Divide o texto em blocos de parágrafos preservando quebras de linha duplas ou parágrafos reais
+    // Se o texto não contiver \n\n mas contiver \n simples com frases longas, normaliza
+    const rawParagraphs = normalizedText.split(/\n\s*\n/).filter(p => p.trim().length > 0);
+    const paragraphs = rawParagraphs.length > 0 ? rawParagraphs : [normalizedText];
+
     const regex = /(<highlight\b[^>]*>[\s\S]*?<\/highlight>)/gi;
-    const parts = comentadoText.split(regex);
 
     return (
-      <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-6 text-xs text-[#E2E8F0] leading-relaxed whitespace-pre-wrap font-sans relative">
-        {parts.map((part, idx) => {
-          if (part.toLowerCase().startsWith('<highlight')) {
-            const typeMatch = part.match(/type=["']([^"']+)["']/i);
-            const tooltipMatch = part.match(/tooltip=["']([^"']+)["']/i);
-            const contentMatch = part.match(/>([\s\S]*?)<\/highlight>/i);
+      <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-6 sm:p-8 text-[#E2E8F0] font-sans relative shadow-inner">
+        {paragraphs.map((paragraph, pIdx) => {
+          const parts = paragraph.split(regex);
 
-            const type = typeMatch ? typeMatch[1] : '';
-            const tooltip = tooltipMatch ? tooltipMatch[1] : '';
-            const innerText = contentMatch ? contentMatch[1] : '';
+          return (
+            <p 
+              key={pIdx} 
+              className="text-xs sm:text-[13px] leading-relaxed sm:leading-loose text-justify hyphens-auto mb-6 last:mb-0 indent-6 tracking-normal select-text"
+            >
+              {parts.map((part, idx) => {
+                if (part.toLowerCase().startsWith('<highlight')) {
+                  const typeMatch = part.match(/type=["']([^"']+)["']/i);
+                  const tooltipMatch = part.match(/tooltip=["']([^"']+)["']/i);
+                  const contentMatch = part.match(/>([\s\S]*?)<\/highlight>/i);
 
-            let bgClass = 'bg-[#1E293B] text-white';
-            let labelText = 'Destaque';
-            let labelColor = 'text-[#C5A059]';
-            let borderClass = 'border-b border-gray-500';
+                  const type = typeMatch ? typeMatch[1] : '';
+                  const tooltip = tooltipMatch ? tooltipMatch[1] : '';
+                  const innerText = contentMatch ? contentMatch[1] : '';
 
-            if (type === 'introducao') {
-              bgClass = 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200';
-              labelText = '📌 Introdução & Tese';
-              labelColor = 'text-amber-400';
-              borderClass = 'border-b-2 border-amber-500/50';
-            } else if (type === 'argumento' || type.startsWith('argumento')) {
-              const numMatch = type.match(/\d+/);
-              const argNum = numMatch ? numMatch[0] : '1';
-              labelText = `💡 Argumento ${argNum}`;
-              borderClass = 'border-b-2';
-              
-              if (argNum === '2') {
-                bgClass = 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-200';
-                labelColor = 'text-orange-400';
-                borderClass += ' border-orange-500/50';
-              } else if (argNum === '3') {
-                bgClass = 'bg-fuchsia-500/15 hover:bg-fuchsia-500/25 text-fuchsia-200';
-                labelColor = 'text-fuchsia-400';
-                borderClass += ' border-fuchsia-500/50';
-              } else if (argNum === '4') {
-                bgClass = 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200';
-                labelColor = 'text-cyan-400';
-                borderClass += ' border-cyan-500/50';
-              } else {
-                // Default ou Argumento 1
-                bgClass = 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-200';
-                labelColor = 'text-sky-400';
-                borderClass += ' border-sky-500/50';
-              }
-            } else if (type === 'coesao') {
-              bgClass = 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200';
-              labelText = '🔗 Coesão & Coerência';
-              labelColor = 'text-indigo-400';
-              borderClass = 'border-b-2 border-indigo-500/50';
-            } else if (type === 'erro') {
-              bgClass = 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 font-medium';
-              labelText = '⚠️ Desvio Gramatical';
-              labelColor = 'text-rose-400';
-              borderClass = 'border-b-2 border-rose-500/80';
-            } else if (type === 'conclusao') {
-              bgClass = 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200';
-              labelText = '✅ Proposta / Conclusão';
-              labelColor = 'text-emerald-400';
-              borderClass = 'border-b-2 border-emerald-500/50';
-            }
+                  let bgClass = 'bg-[#1E293B] text-white';
+                  let labelText = 'Destaque';
+                  let labelColor = 'text-[#C5A059]';
+                  let borderClass = 'border-b border-gray-500';
 
-            const isSelected = destaqueSelecionado && destaqueSelecionado.innerText === innerText && destaqueSelecionado.type === type;
+                  if (type === 'introducao') {
+                    bgClass = 'bg-amber-500/15 hover:bg-amber-500/30 text-amber-200';
+                    labelText = '📌 Introdução & Tese';
+                    labelColor = 'text-amber-400';
+                    borderClass = 'border-b-2 border-amber-500/60';
+                  } else if (type === 'argumento' || type.startsWith('argumento')) {
+                    const numMatch = type.match(/\d+/);
+                    const argNum = numMatch ? numMatch[0] : '1';
+                    labelText = `💡 Argumento ${argNum}`;
+                    borderClass = 'border-b-2';
+                    
+                    if (argNum === '2') {
+                      bgClass = 'bg-orange-500/15 hover:bg-orange-500/30 text-orange-200';
+                      labelColor = 'text-orange-400';
+                      borderClass += ' border-orange-500/60';
+                    } else if (argNum === '3') {
+                      bgClass = 'bg-fuchsia-500/15 hover:bg-fuchsia-500/30 text-fuchsia-200';
+                      labelColor = 'text-fuchsia-400';
+                      borderClass += ' border-fuchsia-500/60';
+                    } else if (argNum === '4') {
+                      bgClass = 'bg-cyan-500/15 hover:bg-cyan-500/30 text-cyan-200';
+                      labelColor = 'text-cyan-400';
+                      borderClass += ' border-cyan-500/60';
+                    } else {
+                      // Default ou Argumento 1
+                      bgClass = 'bg-sky-500/15 hover:bg-sky-500/30 text-sky-200';
+                      labelColor = 'text-sky-400';
+                      borderClass += ' border-sky-500/60';
+                    }
+                  } else if (type === 'coesao') {
+                    bgClass = 'bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-200';
+                    labelText = '🔗 Coesão & Coerência';
+                    labelColor = 'text-indigo-400';
+                    borderClass = 'border-b-2 border-indigo-500/60';
+                  } else if (type === 'erro') {
+                    bgClass = 'bg-rose-500/20 hover:bg-rose-500/35 text-rose-300';
+                    labelText = '⚠️ Desvio Gramatical';
+                    labelColor = 'text-rose-400';
+                    borderClass = 'border-b-2 border-rose-500';
+                  } else if (type === 'conclusao') {
+                    bgClass = 'bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-200';
+                    labelText = '✅ Proposta / Conclusão';
+                    labelColor = 'text-emerald-400';
+                    borderClass = 'border-b-2 border-emerald-500/60';
+                  }
 
-            return (
-              <span 
-                key={idx} 
-                className={`relative group cursor-pointer inline px-1 rounded-sm transition-all duration-150 ${bgClass} ${borderClass} ${isSelected ? 'ring-2 ring-[#C5A059] ring-offset-1 ring-offset-[#0C0E12] font-semibold' : ''}`}
-                onClick={() => setDestaqueSelecionado({ type, tooltip, innerText })}
-                onMouseEnter={() => setDestaqueSelecionado({ type, tooltip, innerText })}
-              >
-                {innerText}
-                
-                {/* TOOLTIP ABSOLUTO POPUP */}
-                <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 p-3.5 bg-[#0F172A] border border-[#1E293B] text-[#E2E8F0] text-[11px] leading-relaxed rounded shadow-2xl opacity-0 scale-95 pointer-events-none group-hover:opacity-100 group-hover:scale-100 transition-all duration-150 z-50 font-sans normal-case select-none">
-                  <span className={`flex items-center gap-1 font-bold mb-1.5 uppercase tracking-wide text-[9px] ${labelColor}`}>
-                    {labelText}
-                  </span>
-                  {tooltip}
-                  {/* Seta do Tooltip */}
-                  <span className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-[#0F172A]" />
-                </span>
-              </span>
-            );
-          }
+                  const isSelected = destaqueSelecionado && destaqueSelecionado.innerText === innerText && destaqueSelecionado.type === type;
 
-          return <React.Fragment key={idx}>{part}</React.Fragment>;
+                  return (
+                    <span 
+                      key={idx} 
+                      className={`relative group cursor-pointer inline px-1 py-0.5 rounded-sm transition-colors duration-150 touch-manipulation ${bgClass} ${borderClass} ${isSelected ? 'shadow-[0_0_0_1px_#C5A059] brightness-125' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDestaqueSelecionado(prev => (prev?.innerText === innerText && prev?.type === type) ? null : { type, tooltip, innerText });
+                      }}
+                      onMouseEnter={() => setDestaqueSelecionado({ type, tooltip, innerText })}
+                    >
+                      {innerText}
+                      
+                      {/* TOOLTIP ABSOLUTO FLUTUANTE BIPARTIDO (PARTE SUPERIOR + FEEDBACK DO MENTOR) */}
+                      <span className={`hidden sm:block absolute bottom-full left-1/2 -translate-x-1/2 mb-3 w-80 sm:w-96 max-w-[92vw] p-3.5 bg-[#0F172A] border border-[#1E293B] text-[#E2E8F0] text-[11px] leading-relaxed rounded-lg shadow-2xl transition-all duration-150 z-50 font-sans normal-case select-none ${isSelected ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none group-hover:opacity-100'}`}>
+                        {/* PARTE SUPERIOR: Categoria e Badge */}
+                        <div className="flex items-center justify-between pb-2 border-b border-[#1E293B]">
+                          <span className={`inline-flex items-center gap-1.5 font-bold uppercase tracking-wide text-[10px] px-2 py-0.5 rounded ${labelColor} bg-white/5`}>
+                            {labelText}
+                          </span>
+                          <span className="text-[9px] font-mono text-[#64748B] uppercase tracking-wider">
+                            Mentor AUFC
+                          </span>
+                        </div>
+
+                        {/* PARTE INFERIOR: Trecho Citado + Análise Detalhada */}
+                        <div className="pt-2.5 space-y-2 text-left">
+                          {/* Trecho citado em itálico com linha dourada */}
+                          <div className="bg-[#0C0E12] border-l-2 border-[#C5A059] px-2.5 py-1.5 rounded-r text-[10px] text-[#E2E8F0] italic font-sans leading-relaxed">
+                            "{innerText}"
+                          </div>
+
+                          {/* Análise do Mentor */}
+                          <div className="text-[11px] text-[#94A3B8] leading-relaxed font-sans">
+                            <strong className="text-white font-semibold">Análise do Mentor: </strong>
+                            <span className="text-slate-300">{tooltip}</span>
+                          </div>
+                        </div>
+
+                        {/* Seta do Tooltip */}
+                        <span className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-[#0F172A]" />
+                      </span>
+                    </span>
+                  );
+                }
+
+                // Preserva quebras simples dentro de um parágrafo se houver
+                return <React.Fragment key={idx}>{part}</React.Fragment>;
+              })}
+            </p>
+          );
         })}
+
+        {/* MOB-UI-01: GAVETA FLUTUANTE INFERIOR MOBILE PARA FEEDBACK IMEDIATO DO MENTOR */}
+        {destaqueSelecionado && (
+          <div 
+            className="sm:hidden fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] inset-x-3 z-50 bg-[#0F172A]/95 backdrop-blur-md border border-[#C5A059] p-3.5 rounded-xl shadow-2xl animate-fade-in text-left select-none"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[#1E293B]">
+              <span className="inline-flex items-center gap-1.5 font-bold uppercase tracking-wide text-[10px] px-2 py-0.5 rounded text-[#C5A059] bg-[#C5A059]/10 border border-[#C5A059]/30">
+                {destaqueSelecionado.type === 'introducao' ? '📌 Introdução & Tese' :
+                 destaqueSelecionado.type === 'argumento1' || destaqueSelecionado.type === 'argumento' ? '💡 Argumento 1' :
+                 destaqueSelecionado.type === 'argumento2' ? '💡 Argumento 2' :
+                 destaqueSelecionado.type === 'argumento3' ? '💡 Argumento 3' :
+                 destaqueSelecionado.type === 'argumento4' ? '💡 Argumento 4' :
+                 destaqueSelecionado.type === 'coesao' ? '🔗 Coesão & Coerência' :
+                 destaqueSelecionado.type === 'erro' ? '⚠️ Desvio Gramatical' :
+                 destaqueSelecionado.type === 'conclusao' ? '✅ Proposta / Conclusão' :
+                 'Destaque do Mentor'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setDestaqueSelecionado(null)}
+                className="p-1 rounded-md text-slate-400 hover:text-white bg-[#1E293B] cursor-pointer"
+                title="Fechar feedback"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="pt-2 space-y-1.5">
+              <div className="bg-[#0C0E12] border-l-2 border-[#C5A059] px-2.5 py-1 rounded-r text-[11px] text-[#E2E8F0] italic font-sans truncate">
+                "{destaqueSelecionado.innerText}"
+              </div>
+              <p className="text-[11px] text-slate-300 leading-relaxed font-sans max-h-28 overflow-y-auto pr-1">
+                <strong className="text-white font-semibold">Análise: </strong>
+                {destaqueSelecionado.tooltip}
+              </p>
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -688,14 +809,14 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
     const textElement = (
       <div className="border-2 border-slate-400 rounded bg-white mb-6 relative overflow-hidden shadow-sm">
         {/* Cabeçalho da Folha Oficial de Concurso */}
-        <div className="border-b-2 border-slate-400 p-4 bg-slate-50 grid grid-cols-3 gap-4 text-[10px] font-sans uppercase tracking-wider text-slate-700">
-          <div className="col-span-2 border-r border-slate-300 pr-4">
+        <div className="border-b-2 border-slate-400 p-4 bg-slate-50 grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-4 text-[10px] font-sans uppercase tracking-wider text-slate-700">
+          <div className="sm:col-span-2 border-b sm:border-b-0 sm:border-r border-slate-300 pb-2 sm:pb-0 sm:pr-4">
             <div className="text-[8px] text-slate-500 font-bold mb-1">PROVA DISCURSIVA — FOLHA DE TEXTO DEFINITIVO</div>
             <div className="font-mono text-xs font-bold text-slate-900 truncate">
               CANDIDATO: <span className="font-sans font-normal text-slate-600">Jotape Lessa (Simulado)</span>
             </div>
           </div>
-          <div className="pl-2 flex flex-col justify-between">
+          <div className="sm:pl-2 flex flex-col justify-between">
             <div>
               <div className="text-[8px] text-slate-500 font-bold mb-1">INSCRIÇÃO DO CANDIDATO</div>
               <div className="font-mono text-xs font-bold text-slate-900">#948.192-TCU</div>
@@ -1365,7 +1486,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
       ` }} />
       
       {/* BANNER PRINCIPAL */}
-      <div className="bg-[#0F172A] border border-[#1E293B] text-white rounded p-6 shadow-md relative overflow-hidden" id="essay-ai-banner">
+      <div className="bg-[#0F172A] border border-[#1E293B] text-white rounded p-4 sm:p-6 shadow-md relative overflow-hidden" id="essay-ai-banner">
         <div className="absolute right-0 bottom-0 opacity-10 pointer-events-none translate-x-12 translate-y-12">
           <PenTool size={240} className="stroke-[#C5A059] stroke-2 animate-pulse" />
         </div>
@@ -1389,7 +1510,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
 
       {/* AVISO DE CHAVE API DO GEMINI */}
       {!hasApiKey && (
-        <div className="bg-[#0F172A] border border-amber-500/30 rounded p-5 space-y-3.5 shadow-md">
+        <div className="bg-[#0F172A] border border-amber-500/30 rounded p-4 sm:p-5 space-y-3.5 shadow-md">
           <div className="flex items-start gap-3">
             <AlertTriangle className="text-amber-500 shrink-0 mt-0.5" size={18} />
             <div className="space-y-1">
@@ -1453,7 +1574,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
               </div>
             </div>
             
-            <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 onClick={handleCopiarCorrecao}
                 className="flex-1 sm:flex-none px-3.5 py-1.5 bg-[#1E293B] hover:bg-[#2D3748] border border-[#2D3748] hover:border-[#C5A059]/40 text-xs font-mono font-medium rounded transition-all flex items-center justify-center gap-1.5 text-white"
@@ -1654,7 +1775,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
               </div>
 
               {/* COLUNA DIREITA: CONTEÚDO DA ABA ATIVA */}
-              <div className="lg:col-span-8 bg-[#0F172A] border border-[#1E293B] rounded p-6 shadow-md min-h-[500px]">
+              <div className="lg:col-span-8 bg-[#0F172A] border border-[#1E293B] rounded min-w-0 p-3.5 sm:p-6 shadow-md min-h-[500px]">
                 
                 {abaResultadoAtiva === 'nota' && (
                   <div className="space-y-6">
@@ -1919,7 +2040,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
         </div>
       ) : (
         /* FORMULÁRIO DE ENVIO */
-        <div className="bg-[#0F172A] border border-[#1E293B] rounded p-6 shadow-md space-y-5" id="essay-form-panel">
+        <div className="bg-[#0F172A] border border-[#1E293B] rounded p-4 sm:p-6 shadow-md space-y-5" id="essay-form-panel">
           
           <div className="border-b border-[#1E293B] pb-4 flex justify-between items-center">
             <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
@@ -1955,7 +2076,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                   setConcurso(e.target.value);
                   salvarFormularioLocal(e.target.value, banca, tipo, tema, texto);
                 }}
-                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans"
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans"
               />
             </div>
 
@@ -1967,7 +2088,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                   setBanca(e.target.value);
                   salvarFormularioLocal(concurso, e.target.value, tipo, tema, texto);
                 }}
-                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans cursor-pointer"
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans cursor-pointer"
               >
                 <option value="">Selecione...</option>
                 <option value="CESPE">CESPE / Cebraspe</option>
@@ -1987,7 +2108,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                   setTipo(e.target.value);
                   salvarFormularioLocal(concurso, banca, e.target.value, tema, texto);
                 }}
-                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans cursor-pointer"
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans cursor-pointer"
               >
                 <option value="">Selecione...</option>
                 <option value="dissertacao argumentativa">Dissertação Argumentativa</option>
@@ -1997,6 +2118,58 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                 <option value="estudo de caso">Estudo de Caso</option>
                 <option value="nota tecnica">Nota Técnica</option>
               </select>
+            </div>
+
+          </div>
+
+          {/* DISCIPLINA E TEMPO GASTO */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-mono font-bold uppercase tracking-wider text-[#94A3B8] flex items-center gap-1.5">
+                Disciplina TCU Vinculada <span className="text-[#C5A059] text-[9px] font-normal">(Contabiliza horas no edital)</span>
+              </label>
+              <select
+                value={materiaId}
+                onChange={(e) => {
+                  setMateriaId(e.target.value);
+                  salvarFormularioLocal(concurso, banca, tipo, tema, texto, e.target.value, tempoGastoMinutos);
+                }}
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans cursor-pointer"
+              >
+                <optgroup label="⭐ Principais Disciplinas Discursivas TCU">
+                  <option value="controle_externo">⭐ Controle Externo (Peça Técnica TCU)</option>
+                  <option value="afo_dir_financeiro">⭐ AFO e Direito Financeiro (Discursiva TCU)</option>
+                  <option value="auditoria_gov">⭐ Auditoria Governamental (Relatório TCU)</option>
+                </optgroup>
+                <optgroup label="Demais Disciplinas">
+                  {listaMaterias
+                    .filter(m => !['controle_externo', 'afo_dir_financeiro', 'auditoria_gov'].includes(m.id))
+                    .map(m => (
+                      <option key={m.id} value={m.id}>{m.sigla} - {m.nome}</option>
+                    ))}
+                </optgroup>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-mono font-bold uppercase tracking-wider text-[#94A3B8] flex items-center justify-between">
+                <span>Tempo Gasto na Elaboração</span>
+                <span className="text-[#C5A059] font-mono">{(tempoGastoMinutos / 60).toFixed(1)}h ({tempoGastoMinutos} min)</span>
+              </label>
+              <input
+                type="number"
+                min="5"
+                max="360"
+                step="5"
+                value={tempoGastoMinutos}
+                onChange={(e) => {
+                  const val = parseInt(e.target.value) || 0;
+                  setTempoGastoMinutos(val);
+                  salvarFormularioLocal(concurso, banca, tipo, tema, texto, materiaId, val);
+                }}
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans"
+              />
             </div>
 
           </div>
@@ -2014,7 +2187,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                 setTema(e.target.value);
                 salvarFormularioLocal(concurso, banca, tipo, e.target.value, texto);
               }}
-              className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-3 text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans resize-y leading-relaxed"
+              className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-3 text-base sm:text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans resize-y leading-relaxed"
             />
           </div>
 
@@ -2034,24 +2207,24 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                 setTexto(e.target.value);
                 salvarFormularioLocal(concurso, banca, tipo, tema, e.target.value);
               }}
-              className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-3.5 text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans resize-y leading-relaxed"
+              className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-3.5 text-base sm:text-xs text-white focus:outline-none focus:border-[#C5A059] font-sans resize-y leading-relaxed"
             />
           </div>
 
           {/* BOTÕES DE AÇÃO */}
-          <div className="flex justify-between items-center pt-2">
+          <div className="flex flex-col sm:flex-row gap-2.5 justify-between items-stretch sm:items-center pt-2">
             <button
               onClick={handleLimparCampos}
-              className="px-4 py-2 text-xs text-[#94A3B8] hover:text-[#E2E8F0] font-mono border border-[#1E293B] hover:border-[#2D3748] rounded transition-colors"
+              className="px-4 py-2 min-h-[40px] sm:min-h-0 text-xs text-[#94A3B8] hover:text-[#E2E8F0] font-mono border border-[#1E293B] hover:border-[#2D3748] rounded-lg transition-colors text-center flex items-center justify-center cursor-pointer touch-manipulation active:scale-98"
             >
               Limpar Campos
             </button>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
               {localStorage.getItem('superestrategico_redacao_recente') && (
                 <button
                   onClick={() => setCorrecaoRaw(localStorage.getItem('superestrategico_redacao_recente'))}
-                  className="px-4 py-2 bg-[#1E293B] hover:bg-[#2D3748] border border-[#2D3748] text-[#94A3B8] hover:text-white rounded text-xs transition-colors font-mono"
+                  className="px-4 py-2 min-h-[40px] sm:min-h-0 bg-[#1E293B] hover:bg-[#2D3748] border border-[#2D3748] text-[#94A3B8] hover:text-white rounded-lg text-xs transition-colors font-mono text-center flex items-center justify-center cursor-pointer touch-manipulation active:scale-98"
                 >
                   Ver Correção Salva
                 </button>
@@ -2060,13 +2233,13 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
               <button
                 onClick={triggerCorrecao}
                 disabled={loading || !hasApiKey}
-                className={`px-6 py-2 rounded text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                className={`w-full sm:w-auto min-h-[44px] px-6 py-2.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer touch-manipulation active:scale-98 ${
                   (!hasApiKey || !texto.trim())
                     ? 'bg-[#1E293B] text-[#64748B] border border-[#2D3748] cursor-not-allowed'
                     : 'bg-[#C5A059] hover:bg-[#C5A059]/90 text-black shadow-md'
                 }`}
               >
-                <Send size={12} /> Solicitar Correção IA
+                <Send size={14} /> Solicitar Correção IA
               </button>
             </div>
           </div>
@@ -2099,7 +2272,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                 setSearchTerm(e.target.value);
                 setPaginaHistorico(1); // Reseta para a primeira página
               }}
-              className="bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-1.5 text-xs text-white placeholder-[#475569] focus:outline-none focus:border-[#C5A059] flex-1 min-w-[180px]"
+              className="bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-1.5 text-base sm:text-xs text-white placeholder-[#475569] focus:outline-none focus:border-[#C5A059] flex-1 min-w-0 sm:min-w-[180px]"
             />
 
             {/* Filtro por Banca */}
@@ -2109,7 +2282,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                 setFiltroBanca(e.target.value);
                 setPaginaHistorico(1);
               }}
-              className="bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-1.5 text-xs text-[#94A3B8] focus:outline-none focus:border-[#C5A059] cursor-pointer"
+              className="bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-1.5 text-base sm:text-xs text-[#94A3B8] focus:outline-none focus:border-[#C5A059] cursor-pointer"
             >
               <option value="todas">Todas as Bancas</option>
               {bancasDisponiveis.map(b => (
@@ -2124,7 +2297,7 @@ TOM E ABORDAGEM: Seja analítico, porém encorajador. Explique o “porquê” d
                 setOrdemHistorico(e.target.value);
                 setPaginaHistorico(1);
               }}
-              className="bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-1.5 text-xs text-[#94A3B8] focus:outline-none focus:border-[#C5A059] cursor-pointer"
+              className="bg-[#0C0E12] border border-[#1E293B] rounded px-3 py-1.5 text-base sm:text-xs text-[#94A3B8] focus:outline-none focus:border-[#C5A059] cursor-pointer"
             >
               <option value="recentes">Mais Recentes</option>
               <option value="nota_max">Maior Nota</option>

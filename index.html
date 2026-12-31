@@ -21,7 +21,7 @@
 
     <!-- iOS / Safari Standalone -->
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Controle TCU" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
@@ -73,7 +73,7 @@
         };
 
         var registerSW = function() {
-          navigator.serviceWorker.register('/sw.js?v=10', { scope: '/', updateViaCache: 'none' })
+          navigator.serviceWorker.register('/sw.js?v=12', { scope: '/', updateViaCache: 'none' })
             .then(function(reg) {
               console.log('[PWA] Service Worker registrado com escopo:', reg.scope);
               reg.update().catch(function() {});

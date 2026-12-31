@@ -46,6 +46,7 @@ export interface Materia {
   aulas: Aula[];
   cor: string; // tailwind color class e.g. "blue", "indigo"
   metaAcertos?: number; // target percentage e.g., 90
+  gradeCustomizada?: boolean; // true quando o aluno substituiu a grade oficial pela do PDF real/NotebookLM
 }
 
 export interface ItemCiclo {
@@ -114,6 +115,15 @@ export interface LogSessao {
   paginasTotais?: number;
   progressoPercentual?: number;
   topicosQuestoes?: Record<string, { acertos: number; erros: number; titulo?: string }>;
+  origem?: string;
+  banca?: string;
+  ano?: string;
+  orgao?: string;
+  cargo?: string;
+  disciplinaQC?: string;
+  questionId?: string;
+  topicosQC?: string[];
+  tagsQC?: string[];
   updatedAt?: string;
 }
 
@@ -149,4 +159,50 @@ export interface RedacaoCorrigida {
   correcaoRaw: string; // The full markdown response from Gemini with tags
   materiaId?: string;
   tempoGastoMinutos?: number;
+}
+
+export interface QConcursosQuestionPayload {
+  questionId: string; // e.g. "Q2049102"
+  materiaRaw: string;
+  topicosRaw?: string[];
+  tags?: string[];
+  banca?: string;
+  ano?: number;
+  orgao?: string;
+  cargo?: string;
+  resultado: 'ACERTO' | 'ERRO';
+  enunciadoSnippet?: string;
+  alternativaEscolhida?: string;
+  timestamp?: number;
+  userId?: string;
+}
+
+export interface QConcursosIngestResponse {
+  success: boolean;
+  duplicate?: boolean;
+  alreadyProcessed?: boolean;
+  mappedTo?: {
+    materiaId: string;
+    aulaId: string;
+    topicoId?: string;
+    confianca: 'alta' | 'media' | 'fallback';
+  };
+  idempotencyKey?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface QConcursosSyncEvent {
+  type: 'qconcursos_question_ingested';
+  questionId: string;
+  materiaId: string;
+  aulaId: string;
+  topicoId?: string;
+  banca: string;
+  resultado: 'ACERTO' | 'ERRO';
+  isAcerto: boolean;
+  materiaRaw: string;
+  topicosRaw: string[];
+  idempotencyKey: string;
+  timestamp: number;
 }

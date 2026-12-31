@@ -14,7 +14,7 @@
         <div>
           <div class="brand-title">
             TCU Auditor
-            <span class="version-tag" id="ext-version">v1.9.0</span>
+            <span class="version-tag" id="ext-version">v2.14.0</span>
           </div>
           <div class="brand-sub">Sincronizador QConcursos</div>
         </div>
@@ -36,6 +36,12 @@
     <main class="tabs-content">
       <!-- ABA 1: PAINEL GERAL -->
       <section id="tab-dashboard" class="tab-pane active">
+        <!-- Seletor Hoje vs Total -->
+        <div class="scope-bar">
+          <button class="scope-pill active" data-scope="hoje">📅 Hoje (<span id="scope-count-hoje">0</span>)</button>
+          <button class="scope-pill" data-scope="total">📚 Total (<span id="scope-count-total">0</span>)</button>
+        </div>
+
         <!-- Métricas Rápidas -->
         <div class="metrics-grid">
           <div class="metric-card">
@@ -59,17 +65,12 @@
         <!-- Barra de Aproveitamento -->
         <div class="progress-box">
           <div class="progress-header">
-            <span>Aproveitamento da Sessão</span>
+            <span id="progress-scope-lbl">Aproveitamento de Hoje</span>
             <span id="progress-percentage-lbl">0%</span>
           </div>
           <div class="progress-bar-bg">
             <div class="progress-bar-fill" id="progress-bar-fill" style="width: 0%;"></div>
           </div>
-        </div>
-
-        <!-- Botão Destaque do Element Picker -->
-        <div class="picker-callout">
-          <button id="btn-popup-picker" class="btn btn-picker w-full">🎯 Ativar Inspetor na Página (Estilo AdBlock)</button>
         </div>
 
         <!-- Ações Rápidas -->
@@ -78,27 +79,46 @@
           <a href="http://tcu.local/material" target="_blank" class="btn btn-primary">Abrir TCU Material ↗</a>
         </div>
 
+        <!-- Botão de Purga no Servidor -->
+        <div style="margin-top: 8px;">
+          <button id="btn-purge-ghost" class="btn btn-danger w-full" style="background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); padding: 7px 10px; font-size: 11px; border-radius: 6px; cursor: pointer;">🧹 Limpar Falsos Positivos no Servidor</button>
+        </div>
+
         <!-- Última Sincronização -->
-        <div class="last-sync-card" id="dashboard-last-sync-card">
+        <div class="last-sync-card" id="dashboard-last-sync-card" style="margin-top: 10px;">
           <div class="card-title">Última Questão Registrada</div>
           <div class="card-body-empty" id="dashboard-last-empty">Nenhuma questão resolvida ainda.</div>
           <div class="card-body-filled hidden" id="dashboard-last-filled">
             <div class="last-q-header">
               <span class="badge-code" id="dash-last-code">Q000000</span>
               <span class="badge-status-pill" id="dash-last-status">ACERTO</span>
+              <span class="dash-last-meta" id="dash-last-meta"></span>
               <span class="dash-channel" id="dash-last-channel">Sincronizado</span>
             </div>
             <div class="dash-last-title" id="dash-last-title">Direito Constitucional</div>
             <div class="dash-last-aula" id="dash-last-aula">Aula 03 - Direitos Individuais</div>
+            <div class="dash-last-topic" id="dash-last-topic"></div>
           </div>
         </div>
       </section>
 
       <!-- ABA 2: DESEMPENHO POR MATÉRIA -->
       <section id="tab-materias" class="tab-pane">
-        <div class="section-desc">Estatísticas detalhadas agrupadas por disciplina:</div>
-        <div class="materias-list" id="materias-list">
-          <div class="empty-state">Nenhum dado por matéria disponível.</div>
+        <div id="materias-overview-view">
+          <div class="section-desc">Desempenho agrupado por disciplina — clique em Detalhes para ver evolução por período:</div>
+          <div class="materias-list" id="materias-list" style="margin-top:8px;">
+            <div class="empty-state">Nenhum dado por matéria disponível.</div>
+          </div>
+        </div>
+        <div id="materia-detalhes-view" class="hidden">
+          <div class="detalhes-topbar">
+            <button id="btn-voltar-materias" class="btn-voltar-materias" type="button">← Voltar</button>
+            <div class="detalhes-title-wrap">
+              <span class="materia-sigla" id="det-materia-sigla">TCU</span>
+              <span class="detalhes-materia-nome" id="det-materia-nome">Matéria</span>
+            </div>
+          </div>
+          <div id="detalhes-materia-body" class="detalhes-materia-body"></div>
         </div>
       </section>
 
@@ -106,6 +126,7 @@
       <section id="tab-historico" class="tab-pane">
         <div class="filter-bar">
           <button class="filter-pill active" data-filter="todos">Todas (<span id="count-todos">0</span>)</button>
+          <button class="filter-pill" data-filter="hoje">Hoje (<span id="count-hoje">0</span>)</button>
           <button class="filter-pill" data-filter="acerto">Acertos (<span id="count-acertos">0</span>)</button>
           <button class="filter-pill" data-filter="erro">Erros (<span id="count-erros">0</span>)</button>
           <button class="btn-clear" id="btn-limpar-historico" title="Limpar histórico da sessão">🗑️</button>
@@ -118,9 +139,9 @@
       <!-- ABA 4: CONFIGURAÇÕES & ELEMENT PICKER -->
       <section id="tab-config" class="tab-pane">
         <div class="config-group">
-          <label class="config-label" for="endpoint-input">Servidor Ubuntu TCU (IP / Host):</label>
-          <input type="text" id="endpoint-input" class="config-input" value="http://tcu.local/api/questoes">
-          <span class="config-hint">Servidor Ubuntu em 192.168.1.247</span>
+          <label class="config-label" for="endpoint-input">Servidor Ubuntu TCU (API Endpoint):</label>
+          <input type="text" id="endpoint-input" class="config-input" value="http://tcu.local/api/qconcursos/ingest">
+          <span class="config-hint">Servidor Ubuntu local (tcu.local / 192.168.1.247)</span>
         </div>
 
         <div class="config-group">
@@ -136,19 +157,16 @@
         <button id="btn-salvar-config" class="btn btn-primary w-full">Salvar Configurações</button>
 
         <div class="config-info-box" style="margin-top: 10px;">
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <strong>🎯 Seletores Calibrados (Element Picker):</strong>
-            <button id="btn-reset-seletores" style="background: #ef4444; color: white; border: none; padding: 2px 6px; border-radius: 4px; font-size: 10px; cursor: pointer;">Redefinir</button>
-          </div>
-          <div id="custom-selectors-report" style="font-size: 11px; color: #cbd5e1; margin-top: 6px; line-height: 1.5;">
-            Carregando seletores...
+          <div style="font-weight: 600; color: #38bdf8; margin-bottom: 4px;">🎯 Motor de Captura: Anchored Feedback Engine</div>
+          <div style="font-size: 11px; color: #94a3b8; line-height: 1.4;">
+            Detecção 100% nativa e calibrada (sem necessidade de seletores manuais). Diferencia com precisão gabaritos oficiais de enunciados negativos.
           </div>
         </div>
 
         <div class="config-info-box">
-          <div><strong>Versão da Extensão:</strong> v1.9.0 (Seletores Tailwind Nativos)</div>
-          <div><strong>Servidor TCU:</strong> http://tcu.local (192.168.1.247)</div>
-          <div><strong>Extensão ID:</strong> tcu-auditor-qconcursos@tcu.local</div>
+          <div><strong>Versão da Extensão:</strong> v2.14.0 (Timer 30s, Top 5 HUD &amp; Detalhes por Matéria)</div>
+          <div><strong>Servidor TCU:</strong> http://tcu.local</div>
+          <div><strong>Status:</strong> Manifest V3 Oficial</div>
         </div>
       </section>
     </main>

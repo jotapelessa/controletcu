@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Materia, CicloEstudo, Simulado, RevisaoEspacada, LogSessao } from '../types';
+import { MODELOS_GEMINI_FALLBACK } from '../utils/iaPromptUtils';
 import { 
   Trash2, 
   RefreshCw, 
@@ -54,7 +55,7 @@ interface DadosEBackupProps {
   simulados: Simulado[];
   revisoes: RevisaoEspacada[];
   historico: LogSessao[];
-  onImportBackup: (backup: AppBackup) => void;
+  onImportBackup: (backup: AppBackup) => Promise<void> | void;
   onResetGeral: (confirmar?: boolean) => Promise<void> | void;
   onResetDadosEstudo: () => Promise<void>;
   onResetConfiguracoes: () => void;
@@ -207,7 +208,7 @@ export default function DadosEBackup({
     setTestMessage('Iniciando comunicação com o Google AI Studio...');
     
     try {
-      const modelsToTry = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.1-flash-lite'];
+      const modelsToTry = [...MODELOS_GEMINI_FALLBACK];
       let response: Response | null = null;
       let data: any = {};
       let lastError = '';
@@ -256,7 +257,7 @@ export default function DadosEBackup({
           registrarConsumoTokens({
             feature: 'teste',
             featureName: 'Teste de Conexão',
-            model: usedModel || 'gemini-3.5-flash',
+            model: usedModel || MODELOS_GEMINI_FALLBACK[0],
             promptTokens: data.usageMetadata.promptTokenCount,
             candidatesTokens: data.usageMetadata.candidatesTokenCount,
             totalTokens: data.usageMetadata.totalTokenCount
@@ -372,6 +373,23 @@ export default function DadosEBackup({
       timer_wrong_list: getLocalStorageItemJson('superestrategico_timer_wrong_list') || [],
       timer_limite_questoes: parseInt(localStorage.getItem('superestrategico_timer_limite_questoes') || '50', 10),
       timer_modal_open: localStorage.getItem('superestrategico_timer_modal_open') === 'true',
+      data_prova: localStorage.getItem('superestrategico_data_prova') || '2027-06-29T13:00:00',
+      meta_aulas_semana: Math.max(1, Number(localStorage.getItem('superestrategico_meta_aulas_semana')) || 6),
+      meta_assertividade: (() => {
+        const parsed = Number(localStorage.getItem('superestrategico_meta_assertividade'));
+        return Number.isFinite(parsed) && parsed >= 50 && parsed <= 100 ? Math.round(parsed) : 90;
+      })(),
+      edital_ciclos_fechados: parseInt(localStorage.getItem('superestrategico_edital_ciclos_fechados') || '0', 10),
+      modo_revisao: localStorage.getItem('superestrategico_modo_revisao') || 'ciclo_disciplina',
+      jurisprudencia_favoritos: getLocalStorageItemJson('superestrategico_jurisprudencia_favoritos') || {},
+      flashcards_custom: getLocalStorageItemJson('superestrategico_flashcards_custom') || [],
+      flashcards_inventory: getLocalStorageItemJson('superflash_inventory') || null,
+      ia_diagnostico_recente: localStorage.getItem('superestrategico_ia_diagnostico_recente'),
+      user_gemini_api_key: localStorage.getItem('superestrategico_user_gemini_api_key') || '',
+      gemini_token_logs: getLocalStorageItemJson('superestrategico_gemini_token_logs') || [],
+      redacao_recente: localStorage.getItem('superestrategico_redacao_recente') || '',
+      ia_checklist_status: getLocalStorageItemJson('superestrategico_ia_checklist_status') || {},
+      deleted_log_ids: getLocalStorageItemJson('superestrategico_deleted_log_ids') || [],
       github_token: localStorage.getItem('superestrategico_github_token') || '',
       github_gist_id: localStorage.getItem('superestrategico_github_gist_id') || ''
     };
@@ -417,7 +435,7 @@ export default function DadosEBackup({
   };
 
   // 4. MANUAL JSON TEXT AREA IMPORT / LOAD FILE
-  const handleImportarJSONPrompt = () => {
+  const handleImportarJSONPrompt = async () => {
     setSuccessMsg('');
     setErrorMsg('');
 
@@ -437,10 +455,11 @@ export default function DadosEBackup({
         throw new Error('Formato inválido: Histórico de sessões de estudo ausente.');
       }
 
-      // Perform state update in App
-      onImportBackup(parsed);
+      // Perform state update in App and sync to cloud
+      setSuccessMsg('🎉 Backup importado com sucesso! Sincronizando com a nuvem...');
+      localStorage.setItem('superestrategico_last_sync_time_raw', Date.now().toString());
+      await onImportBackup(parsed);
 
-      setSuccessMsg('🎉 Backup importado com sucesso! Atualizando planilhas...');
       setImportText('');
       setShowImportArea(false);
       
@@ -567,10 +586,10 @@ export default function DadosEBackup({
 
       const parsedBackup = JSON.parse(backupFile.content) as AppBackup;
       
-      // Perform restore state
-      onImportBackup(parsedBackup);
+      // Perform restore state and sync to cloud
+      setSuccessMsg('🎉 Sincronização Concluída! Restaurando backup e sincronizando...');
+      await onImportBackup(parsedBackup);
 
-      setSuccessMsg('🎉 Sincronização Concluída! Banco de dados atualizado com o backup oficial do seu GitHub. Reiniciando...');
       setTimeout(() => {
         window.location.reload();
       }, 2000);
@@ -726,12 +745,13 @@ export default function DadosEBackup({
     setTimeout(() => setConfigResetSuccess(false), 4000);
   };
 
-  const handleCarregarSimulacaoIA = () => {
+  const handleCarregarSimulacaoIA = async () => {
     if (confirm("⚠️ ATENÇÃO: Esta ação irá sobrescrever o seu progresso local para carregar os dados de simulação de 120h/semana por 3 meses. Deseja prosseguir?")) {
       try {
         const dadosSimulados = gerarDadosSimuladosExtrema();
         
-        onImportBackup({
+        setSuccessMsg('⚡ Dados de simulação extrema carregados! Sincronizando...');
+        await onImportBackup({
           version: "1.2.0",
           timestamp: new Date().toISOString(),
           materias: dadosSimulados.materias,
@@ -741,7 +761,6 @@ export default function DadosEBackup({
           historico: dadosSimulados.historico
         });
 
-        setSuccessMsg('⚡ Dados de simulação extrema carregados com sucesso! Atualizando painel...');
         setTimeout(() => {
           window.location.reload();
         }, 1500);
@@ -756,7 +775,7 @@ export default function DadosEBackup({
     <div className="space-y-6 animate-editorial-node" id="dados-backup-seccao">
       
       {/* HEADER DA SEÇÃO */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-[#0F172A] border border-[#1E293B] p-5 rounded">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-[#0F172A] border border-[#1E293B] p-4 sm:p-5 rounded">
         <div>
           <div className="flex items-center gap-2">
             <Database className="text-[#C5A059]" size={20} />
@@ -1099,14 +1118,14 @@ export default function DadosEBackup({
                   
                   return (
                     <div key={m.id} className="bg-[#0C0E12] border border-[#1E293B]/60 rounded p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5 min-w-[160px]">
+                      <div className="flex items-center gap-2.5 min-w-0 sm:min-w-[160px]">
                         <span className="px-1.5 py-0.5 text-[9px] font-mono font-black rounded text-white shrink-0" style={{ backgroundColor: m.cor }}>
                           {m.sigla}
                         </span>
                         <span className="text-xs font-semibold text-[#E2E8F0] truncate">{m.nome}</span>
                       </div>
 
-                      <div className="flex items-center gap-3 flex-1 justify-end">
+                      <div className="flex items-center gap-3 flex-1 justify-between sm:justify-end w-full sm:w-auto">
                         <input
                           type="range"
                           min="50"
@@ -1117,9 +1136,9 @@ export default function DadosEBackup({
                             const novasMaterias = materias.map(x => x.id === m.id ? { ...x, metaAcertos: val } : x);
                             onSalvarMaterias(novasMaterias);
                           }}
-                          className="w-full max-w-[180px] accent-[#C5A059] h-1 bg-[#1E293B] rounded-lg appearance-none cursor-pointer"
+                          className="w-full sm:max-w-[180px] accent-[#C5A059] h-2 sm:h-1 py-3 sm:py-2 min-h-[40px] sm:min-h-0 bg-transparent rounded-lg appearance-none cursor-pointer touch-pan-x"
                         />
-                        <span className="w-10 text-right font-mono font-bold text-[#C5A059] text-xs">
+                        <span className="w-10 text-right font-mono font-bold text-[#C5A059] text-xs shrink-0">
                           {currentMeta}%
                         </span>
                       </div>
@@ -1364,8 +1383,8 @@ export default function DadosEBackup({
                     <div className="text-sm font-bold font-mono text-emerald-400">
                       ${tokenSummary.totalCostUsd.toFixed(4)} <span className="text-[10px] font-normal text-[#94A3B8]">USD</span>
                     </div>
-                    <div className="text-[9px] text-[#64748B] pt-0.5 border-t border-[#1E293B]/60">
-                      ~R$ {(tokenSummary.totalCostUsd * 5.60).toFixed(4)} BRL (Flash)
+                    <div className="text-[9px] text-[#64748B] pt-0.5 border-t border-[#1E293B]/60" title={`Histórico permanente: ${tokenSummary.totalTokensHistoricoPermanente.toLocaleString('pt-BR')} tokens ($${tokenSummary.totalCostUsdHistoricoPermanente.toFixed(4)})`}>
+                      Acumulado: ${tokenSummary.totalCostUsdHistoricoPermanente.toFixed(4)} ({tokenSummary.totalTokensHistoricoPermanente.toLocaleString('pt-BR')} tk)
                     </div>
                   </div>
                 </div>
@@ -1401,6 +1420,13 @@ export default function DadosEBackup({
                           title={`Editais: ${tokenSummary.porRecurso.edital.tokens} tokens (${tokenSummary.porRecurso.edital.pct}%)`} 
                         />
                       )}
+                      {tokenSummary.porRecurso.jurisprudencia?.pct > 0 && (
+                        <div 
+                          style={{ width: `${tokenSummary.porRecurso.jurisprudencia.pct}%` }} 
+                          className="bg-amber-500 h-full transition-all duration-500" 
+                          title={`Jurisprudência: ${tokenSummary.porRecurso.jurisprudencia.tokens} tokens (${tokenSummary.porRecurso.jurisprudencia.pct}%)`} 
+                        />
+                      )}
                       {tokenSummary.porRecurso.teste.pct > 0 && (
                         <div 
                           style={{ width: `${tokenSummary.porRecurso.teste.pct}%` }} 
@@ -1411,7 +1437,7 @@ export default function DadosEBackup({
                     </div>
 
                     {/* Legendas com badges */}
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
                       <div className="flex items-center gap-1.5 text-[10px]">
                         <span className="w-2 h-2 rounded-full bg-[#C5A059] shrink-0" />
                         <span className="text-[#94A3B8] truncate">Redações:</span>
@@ -1426,6 +1452,11 @@ export default function DadosEBackup({
                         <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                         <span className="text-[#94A3B8] truncate">Editais:</span>
                         <span className="font-mono text-white font-semibold ml-auto">{tokenSummary.porRecurso.edital.pct}%</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10px]">
+                        <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                        <span className="text-[#94A3B8] truncate">Jurisprudência:</span>
+                        <span className="font-mono text-white font-semibold ml-auto">{tokenSummary.porRecurso.jurisprudencia?.pct || 0}%</span>
                       </div>
                     </div>
                   </div>
@@ -1463,7 +1494,8 @@ export default function DadosEBackup({
                             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                               log.feature === 'redacao' ? 'bg-[#C5A059]' :
                               log.feature === 'diagnostico' ? 'bg-sky-400' :
-                              log.feature === 'edital' ? 'bg-emerald-400' : 'bg-purple-400'
+                              log.feature === 'edital' ? 'bg-emerald-400' :
+                              log.feature === 'jurisprudencia' ? 'bg-amber-400' : 'bg-purple-400'
                             }`} />
                             <div className="min-w-0">
                               <p className="font-semibold text-white truncate">{log.featureName}</p>

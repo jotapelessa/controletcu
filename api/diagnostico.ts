@@ -1,18 +1,108 @@
 import { GoogleGenAI } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
+import { buildCoachPrompt, MODELOS_GEMINI_FALLBACK } from '../src/utils/iaPromptUtils';
+import { calcularMetricasConsolidadas } from '../src/utils/metricasConsolidadas';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    }
-  }
-});
+const ai = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        }
+      }
+    })
+  : null;
 
 const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
 const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-const supabase = createClient(supabaseUrl, supabaseAnonKey);
+const supabase = (supabaseUrl && supabaseAnonKey) ? createClient(supabaseUrl, supabaseAnonKey) : null;
+
+function isErroDiagnosticoTransitorio(errMsg: string, causeMsg: string, statusMsg: string, statusNum: number): boolean {
+  if (statusNum === 404 || statusNum === 400 || statusNum === 403) return false;
+  if (statusNum === 503 || statusNum === 429 || statusNum === 500 || statusNum === 502 || statusNum === 504) return true;
+  return /fetch failed|EAI_AGAIN|ETIMEDOUT|ECONNRESET|ENOTFOUND|Tempo limite|UNAVAILABLE|overloaded|high demand|429|503/i.test(`${errMsg} ${causeMsg} ${statusMsg}`);
+}
+
+export async function executarFallbackGeminiDiagnostico(
+  activeAi: { models: { generateContent: (args: { model: string; contents: string }) => Promise<any> } },
+  prompt: string,
+  modelsToTry: readonly string[] = MODELOS_GEMINI_FALLBACK,
+  retryDelayMs: number = 1200
+): Promise<{
+  responseText: string;
+  usageMetadata: any;
+  modeloUtilizado: string;
+  errosPorModelo: string[];
+}> {
+  let responseText = "";
+  let usageMetadata: any = null;
+  let lastError: any = null;
+  let modeloUtilizado = "";
+  const errosPorModelo: string[] = [];
+
+  for (const modelName of modelsToTry) {
+    let abortCadeia = false;
+    for (let tentativa = 1; tentativa <= 2; tentativa++) {
+      try {
+        const response = await activeAi.models.generateContent({
+          model: modelName,
+          contents: prompt,
+        });
+        if (response && response.text && response.text.trim().length > 0) {
+          responseText = response.text;
+          usageMetadata = response.usageMetadata;
+          modeloUtilizado = modelName;
+          break;
+        }
+        throw new Error(`Resposta vazia ou bloqueada do modelo ${modelName}`);
+      } catch (err: any) {
+        lastError = err;
+        const statusMsg = err?.status || err?.code || err?.cause?.code || "";
+        const errMsg = err?.message || String(err);
+        const causeMsg = err?.cause?.message || "";
+        const statusNum = Number(err?.status ?? err?.code);
+
+        if (statusNum === 400 || statusNum === 403) {
+          errosPorModelo.push(`${modelName}${statusMsg ? ` (${statusMsg})` : ''}: ${errMsg}`);
+          console.warn(`[IA Diagnóstico Servidor] Erro fatal (${statusNum}) com modelo ${modelName}: ${errMsg}. Abortando fallback.`);
+          abortCadeia = true;
+          break;
+        }
+
+        const transitorio = isErroDiagnosticoTransitorio(errMsg, causeMsg, String(statusMsg), statusNum);
+        if (transitorio && tentativa === 1) {
+          console.warn(`[IA Diagnóstico Servidor] Falha transitória em ${modelName}${statusMsg ? ` (${statusMsg})` : ''}: ${errMsg}. Repetindo em ${retryDelayMs}ms...`);
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
+
+        errosPorModelo.push(`${modelName}${statusMsg ? ` (${statusMsg})` : ''}: ${errMsg}`);
+        console.warn(`[IA Diagnóstico Servidor] Falha no modelo ${modelName}${statusMsg ? ` (${statusMsg})` : ''}:`, errMsg);
+        break;
+      }
+    }
+    if (responseText || abortCadeia) break;
+  }
+
+  if (!responseText) {
+    if (errosPorModelo.length > 0) {
+      const statusNum = Number(lastError?.status ?? lastError?.code);
+      const prefixo = (statusNum === 400 || statusNum === 403)
+        ? `Chave API Gemini inválida ou sem permissão (HTTP ${statusNum})`
+        : 'Falha na cadeia Gemini';
+      const erroAgregado: any = new Error(`[IA Diagnóstico Servidor] ${prefixo}: ${errosPorModelo.join(' | ')}`);
+      if (lastError?.status) erroAgregado.status = lastError.status;
+      if (lastError?.code) erroAgregado.code = lastError.code;
+      erroAgregado.errosPorModelo = errosPorModelo;
+      throw erroAgregado;
+    }
+    if (lastError) throw lastError;
+    responseText = "Não foi possível gerar seu diagnóstico inteligente no momento. Tente registrar mais horas de estudo.";
+  }
+
+  return { responseText, usageMetadata, modeloUtilizado, errosPorModelo };
+}
 
 export default async function handler(req: any, res: any) {
   // Configurando CORS básico para segurança
@@ -21,7 +111,7 @@ export default async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
+    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-Gemini-Api-Key'
   );
 
   if (req.method === 'OPTIONS') {
@@ -40,101 +130,96 @@ export default async function handler(req: any, res: any) {
   const token = authHeader.split(' ')[1];
 
   try {
+    if (!supabase) {
+      return res.status(500).json({ success: false, error: 'Configuração do Supabase ausente no servidor.' });
+    }
     const { data: { user }, error: authError } = await supabase.auth.getUser(token);
     if (authError || !user) {
       return res.status(401).json({ success: false, error: 'Acesso não autorizado. Sessão inválida ou expirada.' });
     }
 
-    const { materias, simulados, historico, totalHoras, totalQuestoes, totalAcertos } = req.body;
+    const {
+      materias = [],
+      simulados = [],
+      historico = [],
+      totalHoras = 0,
+      totalQuestoes = 0,
+      totalAcertos = 0,
+      ciclo,
+      revisoes = [],
+      ciclosFechadosBase = 0,
+      metaPadrao,
+      planejamentoSemanal,
+      redacoes = [],
+      horasPeriodizadas
+    } = req.body;
 
-    if (!process.env.GEMINI_API_KEY) {
+    const apiKey = (req.headers['x-gemini-api-key'] as string) || process.env.GEMINI_API_KEY || process.env.API_KEY;
+
+    if (!apiKey) {
       return res.status(200).json({
         success: true,
         diagnostico: "⚠️ **Chave API (GEMINI_API_KEY) não encontrada.** Por favor, configure seus segredos no painel de Configurações para habilitar o Diagnóstico Inteligente de IA!"
       });
     }
 
-    const materiasResumo = materias.map((m: any) => {
-      const concluidas = m.aulas.filter((a: any) => a.status === 'Concluído').length;
-      const emProgresso = m.aulas.filter((a: any) => a.status !== 'Não Iniciado' && a.status !== 'Concluído').length;
-      
-      let totQuestoes = 0;
-      let totAcertos = 0;
-      m.aulas.forEach((a: any) => {
-        totQuestoes += (a.questoesResolvidas || 0);
-        totAcertos += (a.questoesAcertadas || 0);
-      });
-
-      const histMateria = (historico || []).filter((h: any) => h.materiaId === m.id);
-      const mQuestHist = histMateria.reduce((acc: number, curr: any) => acc + (curr.questoesResolvidas || 0), 0);
-      const mAcertHist = histMateria.reduce((acc: number, curr: any) => acc + (curr.questoesAcertadas || 0), 0);
-
-      const finalQuestoes = Math.max(totQuestoes, mQuestHist);
-      const finalAcertos = Math.max(totAcertos, mAcertHist);
-      const taxaAcerto = finalQuestoes > 0 ? Math.round((finalAcertos / finalQuestoes) * 100) : 0;
-      const meta = m.metaAcertos !== undefined ? m.metaAcertos : (['CEX', 'AFO', 'AUD'].includes(m.sigla) ? 95 : 90);
-
-      return `- **${m.nome} (${m.sigla})**: ${concluidas}/${m.aulas.length} aulas concluídas. ${emProgresso} em progresso. Questões resolvidas: ${finalQuestoes}, Acerto: ${taxaAcerto}% (Meta Configurada: ${meta}%)`;
-    }).join("\n");
-
-    const simuladosResumo = simulados && simulados.length > 0
-      ? simulados.map((s: any) => `- **${s.titulo}** (${s.data}): ${s.questoesAcertadas}/${s.totalQuestoes} acertos (${Math.round((s.questoesAcertadas/s.totalQuestoes)*100)}%)`).join("\n")
-      : "Nenhum simulado cadastrado ainda.";
-
-    const historicoResumo = historico && historico.length > 0
-      ? historico.slice(0, 5).map((h: any) => `- ${new Date(h.data).toLocaleDateString('pt-BR')}: Estudou ${h.materiaId} por ${h.duracaoMinutos} min (${h.tipo})`).join("\n")
-      : "Nenhum histórico recente.";
-
-    const prompt = `Você é um Coach e Mentor altamente especializado no concurso de Auditor de Controle Externo do TCU (Tribunal de Contas da União), a área mais concorrida de controle. 
-Analise as estatísticas atuais de estudos deste assinante do Estratégia Concursos e gere um diagnóstico de estudos estratégico profissional, com feedback crítico, construtivo e motivador em Português (Brasil).
-
-### Métricas de Estudo Gerais:
-- **Total de Horas Estudadas**: ${(totalHoras ?? 0).toFixed(1)} horas
-- **Total de Questões Feitas**: ${totalQuestoes ?? 0}
-- **Média Geral de Acertos**: ${(totalQuestoes ?? 0) > 0 ? Math.round(((totalAcertos ?? 0) / (totalQuestoes ?? 1)) * 100) : 0}%
-
-### Desempenho por Matéria (Baseado no Edital Estratégia):
-${materiasResumo}
-
-### Histórico de Simulados da Banca:
-${simuladosResumo}
-
-### Últimas Sessões de Estudo Registradas:
-${historicoResumo}
-
-### Instruções Cruciais de Estrutura da Resposta:
-Você deve estruturar seu laudo técnico exatamente com os delimitadores de tag indicados abaixo. Não coloque nenhum texto fora delas:
-
-[DIAGNOSTICO_GERAL]
-(Escreva aqui o diagnóstico geral detalhado sobre o volume de horas e taxa de acertos em relação ao nível exigido de 90-95% (ou conforme metas configuradas por matéria) exigido para o TCU.)
-
-[ALERTA_FRAQUEZA]
-(Identifique e disserte sobre as matérias com pior desempenho ou inércia de estudos, alertando sobre o risco estatístico destas no edital do TCU.)
-
-[RECOMENDACOES]
-(Dicas práticas de remediação para o ciclo de estudos e gestão de revisões espaçadas.)
-
-[PASSOS]
-- [ ] Passo 1
-- [ ] Passo 2
-(Defina um checklist com 2 ou 3 passos de ação imediata que o usuário deve seguir hoje. Utilize obrigatoriamente o formato de tarefas do Markdown: "- [ ] Texto do passo").
-
-Mantenha uma linguagem acadêmica, séria e focada na excelência profissional que o cargo de Auditor exige.`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
-      contents: prompt,
+    // Instância dinâmica se chave do usuário vier via header
+    const activeAi = (ai && apiKey === process.env.GEMINI_API_KEY) ? ai : new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
     });
+
+    const parsedMetaPadrao = Number(metaPadrao);
+    const metaPadraoValida = Number.isFinite(parsedMetaPadrao) && parsedMetaPadrao >= 50 && parsedMetaPadrao <= 100
+      ? Math.round(parsedMetaPadrao)
+      : undefined;
+
+    // ACH-01 / ACH-35 / ACH-F4-04: Motor Canônico de Consolidação (SSOT) garantindo paridade total com o painel e estatísticas
+    const metricasConsolidadas = calcularMetricasConsolidadas(
+      materias,
+      historico,
+      {
+        ciclosFechadosBase: Number(ciclosFechadosBase) || 0,
+        ...(metaPadraoValida !== undefined ? { metaPadrao: metaPadraoValida } : {})
+      },
+      simulados,
+      redacoes
+    );
+
+    const prompt = buildCoachPrompt({
+      materias,
+      metricasConsolidadas,
+      historico,
+      simulados,
+      revisoes,
+      redacoes,
+      ciclo,
+      planejamentoSemanal,
+      horasPeriodizadas,
+      totalHoras,
+      totalQuestoes,
+      totalAcertos
+    });
+
+    // Resiliência de modelos: Cadeia ativa v1beta com fallbacks automáticos (paridade cliente/servidor)
+    const { responseText, usageMetadata, modeloUtilizado } = await executarFallbackGeminiDiagnostico(
+      activeAi,
+      prompt,
+      MODELOS_GEMINI_FALLBACK
+    );
 
     return res.status(200).json({
       success: true,
-      diagnostico: response.text || "Não foi possível gerar seu diagnóstico inteligente. Tente registrar mais horas de estudo.",
-      usageMetadata: response.usageMetadata
+      diagnostico: responseText,
+      usageMetadata,
+      modeloUtilizado
     });
 
   } catch (err: any) {
     console.error("Erro no diagnóstico Gemini:", err);
-    return res.status(500).json({
+    const statusNum = Number(err?.status ?? err?.code);
+    const httpStatus = (statusNum >= 400 && statusNum < 600) ? statusNum : 500;
+    return res.status(httpStatus).json({
       success: false,
       error: err.message || "Erro interno do servidor ao gerar diagnóstico"
     });

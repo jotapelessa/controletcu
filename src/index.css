@@ -15,11 +15,70 @@ html {
   background-color: #0C0E12;
   color: #E2E8F0;
   font-family: var(--font-sans);
+  overflow-x: clip;
+  max-width: 100vw;
+  width: 100%;
+  position: relative;
+  -webkit-tap-highlight-color: transparent;
 }
 
 body {
   background-color: #0C0E12;
   color: #E2E8F0;
+  overflow-x: clip;
+  max-width: 100vw;
+  width: 100%;
+  position: relative;
+}
+
+#root {
+  overflow-x: clip;
+  max-width: 100vw;
+  width: 100%;
+  position: relative;
+}
+
+/* Utilitários ergonômicos e mobile-first */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.touch-manipulation {
+  touch-action: manipulation;
+}
+
+.safe-area-top, .pt-safe {
+  padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+}
+
+.safe-area-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
+.pb-safe-nav {
+  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+}
+
+/* Previne recarregamento acidental e rolagem elástica excessiva em PWA standalone */
+body {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Otimizações quando o app roda em PWA standalone (instalado na tela inicial) */
+@media all and (display-mode: standalone) {
+  body {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  input, textarea, [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
 }
 
 /* Custom premium scrollbar for seamless dark mode */
@@ -68,3 +127,58 @@ body {
 .animate-pulse-gold {
   animation: pulseGold 1.5s ease-in-out 1;
 }
+
+/* ACH-39: Estilos e Regras de Impressão e Exportação em PDF (@media print) */
+@media print {
+  @page {
+    margin: 1.5cm;
+    size: auto;
+  }
+
+  html, body, #root {
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+    overflow: visible !important;
+    height: auto !important;
+    min-height: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    position: static !important;
+  }
+
+  /* Ocultar navegação, sidebars, botões e elementos interativos na impressão */
+  nav,
+  aside,
+  header,
+  footer,
+  .no-print,
+  button,
+  [role="button"],
+  .fixed,
+  .sticky {
+    display: none !important;
+  }
+
+  /* Expansão de contêineres e desbloqueio de scrollbars para impressão limpa de páginas longas */
+  main,
+  #superestrategico-content-viewport,
+  div {
+    overflow: visible !important;
+    height: auto !important;
+    max-height: none !important;
+    box-shadow: none !important;
+  }
+
+  /* Preservar legibilidade tipográfica com contraste escuro */
+  h1, h2, h3, h4, h5, h6, p, span, strong, td, th, li {
+    color: #0f172a !important;
+  }
+
+  /* Evitar quebra inadequada de blocos e cards */
+  .card, article, section, tr {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+}
+

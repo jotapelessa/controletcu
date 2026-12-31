@@ -9,13 +9,13 @@ const rootDir = process.cwd();
 
 test('Fase 9 (ACH-PWA-01 & ACH-PWA-02): Service Worker Network-First, Cache-Buster e Headers no-store em server.ts / index.html', () => {
   const swCode = fs.readFileSync(path.join(rootDir, 'public/sw.js'), 'utf8');
-  assert.ok(swCode.includes("tcu-auditor-cache-v10-20261109") || swCode.includes("tcu-auditor-cache-v9-20261107"), 'SW deve ter CACHE_NAME atualizado');
+  assert.ok(swCode.includes("tcu-auditor-cache-v12-20261109") || swCode.includes("tcu-auditor-cache-v10-20261109") || swCode.includes("tcu-auditor-cache-v9-20261107"), 'SW deve ter CACHE_NAME atualizado');
   assert.ok(swCode.includes("SKIP_WAITING"), 'SW deve responder a mensagens SKIP_WAITING');
   assert.ok(swCode.includes("CLEAR_ALL_CACHES"), 'SW deve responder a mensagens CLEAR_ALL_CACHES');
   assert.ok(swCode.includes("cache: 'no-store'"), 'SW deve usar no-store para navegação/HTML');
 
   const indexHtml = fs.readFileSync(path.join(rootDir, 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes("/sw.js?v=10") || indexHtml.includes("/sw.js?v=9"), 'index.html deve registrar sw.js com cache-buster');
+  assert.ok(indexHtml.includes("/sw.js?v=12") || indexHtml.includes("/sw.js?v=10") || indexHtml.includes("/sw.js?v=9"), 'index.html deve registrar sw.js com cache-buster');
   assert.ok(indexHtml.includes("updateViaCache: 'none'"), 'index.html deve usar updateViaCache: none');
   assert.ok(indexHtml.includes("/api/version"), 'index.html deve verificar /api/version para invalidação automática de bundle obsoleto');
   assert.ok(indexHtml.includes("controllerchange"), 'index.html deve escutar controllerchange para recarregar o novo bundle');

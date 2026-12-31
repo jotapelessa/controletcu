@@ -1,11 +1,14 @@
 /**
  * Utilitário para rastreamento, cálculo de custos e métricas de consumo de tokens da API do Google Gemini.
+ * Inclui suporte a acumuladores permanentes em localStorage e tracking de jurisprudência.
  */
+
+export type GeminiFeature = 'redacao' | 'diagnostico' | 'edital' | 'teste' | 'jurisprudencia';
 
 export interface GeminiTokenLog {
   id: string;
   timestamp: string; // ISO String
-  feature: 'redacao' | 'diagnostico' | 'edital' | 'teste';
+  feature: GeminiFeature;
   featureName: string;
   model: string;
   promptTokens: number;
@@ -21,27 +24,55 @@ export interface TokenUsageSummary {
   totalCostUsd: number;
   totalAnalises: number;
   mediaTokensPorAnalise: number;
+  totalTokensHistoricoPermanente: number;
+  totalCostUsdHistoricoPermanente: number;
   porRecurso: {
     redacao: { tokens: number; analises: number; pct: number };
     diagnostico: { tokens: number; analises: number; pct: number };
     edital: { tokens: number; analises: number; pct: number };
     teste: { tokens: number; analises: number; pct: number };
+    jurisprudencia: { tokens: number; analises: number; pct: number };
   };
 }
 
 const STORAGE_KEY = 'superestrategico_gemini_token_logs';
+export const STORAGE_KEY_TOKENS_HISTORICO = 'superestrategico_tokens_total_historico';
+export const STORAGE_KEY_CUSTO_HISTORICO = 'superestrategico_tokens_custo_total_historico';
 const MAX_LOGS = 100;
 
-// Preços por 1 milhão de tokens (estimativa para família Gemini Flash no Google AI Studio)
-const PRECO_INPUT_POR_MILHAO = 0.075; // $0.075 / 1M prompt tokens
-const PRECO_OUTPUT_POR_MILHAO = 0.30;  // $0.30 / 1M output tokens
+// Tabela de preços por 1 milhão de tokens (Google AI Studio / Gemini API)
+export const PRECOS_GEMINI_POR_MILHAO: Record<string, { input: number; output: number }> = {
+  'gemini-2.5-flash': { input: 0.075, output: 0.30 },
+  'gemini-3.5-flash-lite': { input: 0.0375, output: 0.15 },
+  'gemini-2.5-flash-lite': { input: 0.0375, output: 0.15 },
+  'gemini-2.5-flash-preview': { input: 0.075, output: 0.30 },
+  'gemini-3.8-flash': { input: 0.075, output: 0.30 },
+  'gemini-2.5-pro': { input: 1.25, output: 5.00 },
+  'gemini-pro': { input: 1.25, output: 5.00 }
+};
+
+const PRECO_DEFAULT_INPUT = 0.075;
+const PRECO_DEFAULT_OUTPUT = 0.30;
 
 /**
- * Calcula o custo estimado em USD com base nos tokens de entrada e saída.
+ * Calcula o custo estimado em USD com base nos tokens de entrada, saída e modelo utilizado.
  */
-export function calcularCustoEstimadoUsd(promptTokens: number, candidatesTokens: number): number {
-  const custoInput = (promptTokens / 1_000_000) * PRECO_INPUT_POR_MILHAO;
-  const custoOutput = (candidatesTokens / 1_000_000) * PRECO_OUTPUT_POR_MILHAO;
+export function calcularCustoEstimadoUsd(promptTokens: number, candidatesTokens: number, model?: string): number {
+  const modelKey = (model || '').trim().toLowerCase();
+  let precos = { input: PRECO_DEFAULT_INPUT, output: PRECO_DEFAULT_OUTPUT };
+
+  if (modelKey && Object.prototype.hasOwnProperty.call(PRECOS_GEMINI_POR_MILHAO, modelKey)) {
+    precos = PRECOS_GEMINI_POR_MILHAO[modelKey];
+  } else if (modelKey.includes('pro')) {
+    precos = PRECOS_GEMINI_POR_MILHAO['gemini-2.5-pro'];
+  } else if (modelKey.includes('lite')) {
+    precos = PRECOS_GEMINI_POR_MILHAO['gemini-3.5-flash-lite'];
+  } else {
+    precos = PRECOS_GEMINI_POR_MILHAO['gemini-2.5-flash'];
+  }
+
+  const custoInput = (promptTokens / 1_000_000) * precos.input;
+  const custoOutput = (candidatesTokens / 1_000_000) * precos.output;
   return Number((custoInput + custoOutput).toFixed(6));
 }
 
@@ -50,7 +81,7 @@ export function calcularCustoEstimadoUsd(promptTokens: number, candidatesTokens:
  */
 export function obterLogsTokens(): GeminiTokenLog[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -76,9 +107,10 @@ export function definirLogsTokens(logs: GeminiTokenLog[]): void {
 
 /**
  * Registra uma nova operação de consumo de tokens.
+ * Atualiza tanto os logs recentes (máx 100) quanto os acumuladores permanentes.
  */
 export function registrarConsumoTokens(params: {
-  feature: 'redacao' | 'diagnostico' | 'edital' | 'teste';
+  feature: GeminiFeature;
   featureName: string;
   model?: string;
   promptTokens?: number;
@@ -92,14 +124,15 @@ export function registrarConsumoTokens(params: {
     Number(params.totalTokens || 0)
   );
 
-  const costUsd = calcularCustoEstimadoUsd(promptTokens, candidatesTokens);
+  const model = params.model || 'gemini-2.5-flash';
+  const costUsd = calcularCustoEstimadoUsd(promptTokens, candidatesTokens, model);
 
   const novoLog: GeminiTokenLog = {
     id: `token_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
     timestamp: new Date().toISOString(),
     feature: params.feature,
     featureName: params.featureName,
-    model: params.model || 'gemini-3.5-flash',
+    model,
     promptTokens,
     candidatesTokens,
     totalTokens,
@@ -108,19 +141,38 @@ export function registrarConsumoTokens(params: {
 
   const logsAtuais = obterLogsTokens();
   const logsAtualizados = [novoLog, ...logsAtuais].slice(0, MAX_LOGS);
-
   definirLogsTokens(logsAtualizados);
+
+  // Acumuladores Permanentes em localStorage (não são truncados ao atingir 100 logs)
+  try {
+    if (typeof window !== 'undefined') {
+      const totalTokensAntigo = parseInt(localStorage.getItem(STORAGE_KEY_TOKENS_HISTORICO) || '0', 10) || 0;
+      const custoAntigo = parseFloat(localStorage.getItem(STORAGE_KEY_CUSTO_HISTORICO) || '0') || 0;
+
+      localStorage.setItem(STORAGE_KEY_TOKENS_HISTORICO, (totalTokensAntigo + totalTokens).toString());
+      localStorage.setItem(STORAGE_KEY_CUSTO_HISTORICO, (custoAntigo + costUsd).toFixed(6));
+    }
+  } catch (err) {
+    console.error('Erro ao atualizar acumuladores permanentes de tokens:', err);
+  }
+
   return novoLog;
 }
 
 /**
- * Limpa todo o histórico de consumo de tokens.
+ * Limpa o histórico de consumo de tokens.
  */
-export function limparHistoricoTokens(): void {
+export function limparHistoricoTokens(limparPermanente = false): void {
   try {
-    localStorage.removeItem(STORAGE_KEY);
-    window.dispatchEvent(new Event('superestrategico_tokens_updated'));
-    window.dispatchEvent(new Event('superestrategico_config_updated'));
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem(STORAGE_KEY);
+      if (limparPermanente) {
+        localStorage.removeItem(STORAGE_KEY_TOKENS_HISTORICO);
+        localStorage.removeItem(STORAGE_KEY_CUSTO_HISTORICO);
+      }
+      window.dispatchEvent(new Event('superestrategico_tokens_updated'));
+      window.dispatchEvent(new Event('superestrategico_config_updated'));
+    }
   } catch (err) {
     console.error('Erro ao limpar histórico de tokens:', err);
   }
@@ -141,7 +193,8 @@ export function obterResumoTokens(): TokenUsageSummary {
     redacao: { tokens: 0, analises: 0, pct: 0 },
     diagnostico: { tokens: 0, analises: 0, pct: 0 },
     edital: { tokens: 0, analises: 0, pct: 0 },
-    teste: { tokens: 0, analises: 0, pct: 0 }
+    teste: { tokens: 0, analises: 0, pct: 0 },
+    jurisprudencia: { tokens: 0, analises: 0, pct: 0 }
   };
 
   for (const log of logs) {
@@ -165,6 +218,27 @@ export function obterResumoTokens(): TokenUsageSummary {
     porRecurso.diagnostico.pct = Math.round((porRecurso.diagnostico.tokens / totalTokens) * 100);
     porRecurso.edital.pct = Math.round((porRecurso.edital.tokens / totalTokens) * 100);
     porRecurso.teste.pct = Math.round((porRecurso.teste.tokens / totalTokens) * 100);
+    porRecurso.jurisprudencia.pct = Math.round((porRecurso.jurisprudencia.tokens / totalTokens) * 100);
+  }
+
+  let totalTokensHistoricoPermanente = totalTokens;
+  let totalCostUsdHistoricoPermanente = totalCostUsd;
+
+  try {
+    if (typeof window !== 'undefined') {
+      const rawTokens = localStorage.getItem(STORAGE_KEY_TOKENS_HISTORICO);
+      const rawCusto = localStorage.getItem(STORAGE_KEY_CUSTO_HISTORICO);
+      if (rawTokens) {
+        const parsedTokens = parseInt(rawTokens, 10);
+        if (!isNaN(parsedTokens)) totalTokensHistoricoPermanente = Math.max(totalTokens, parsedTokens);
+      }
+      if (rawCusto) {
+        const parsedCusto = parseFloat(rawCusto);
+        if (!isNaN(parsedCusto)) totalCostUsdHistoricoPermanente = Math.max(totalCostUsd, parsedCusto);
+      }
+    }
+  } catch {
+    // Fallback para os valores correntes
   }
 
   return {
@@ -174,6 +248,8 @@ export function obterResumoTokens(): TokenUsageSummary {
     totalCostUsd: Number(totalCostUsd.toFixed(6)),
     totalAnalises,
     mediaTokensPorAnalise,
+    totalTokensHistoricoPermanente,
+    totalCostUsdHistoricoPermanente: Number(totalCostUsdHistoricoPermanente.toFixed(6)),
     porRecurso
   };
 }

@@ -76,10 +76,14 @@ CREATE TABLE IF NOT EXISTS public.user_data_sync (
     ciclo JSONB NOT NULL DEFAULT '{}'::jsonb,
     simulados JSONB NOT NULL DEFAULT '[]'::jsonb,
     revisoes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    redacoes JSONB NOT NULL DEFAULT '[]'::jsonb,
     historico JSONB NOT NULL DEFAULT '[]'::jsonb,
     planejamento_semanal JSONB,
     configuracoes JSONB
 );
+
+-- Garantir adição de coluna em instâncias pré-existentes
+ALTER TABLE public.user_data_sync ADD COLUMN IF NOT EXISTS redacoes JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 ALTER TABLE public.user_data_sync ENABLE ROW LEVEL SECURITY;
 
@@ -189,7 +193,9 @@ CREATE TABLE IF NOT EXISTS public.redacoes_corrigidas (
     tema TEXT,
     texto TEXT,
     nota_global TEXT,
-    correcao_raw TEXT
+    correcao_raw TEXT,
+    materia_id TEXT,
+    tempo_gasto_minutos INTEGER
 );
 
 ALTER TABLE public.redacoes_corrigidas ENABLE ROW LEVEL SECURITY;
@@ -237,3 +243,40 @@ CREATE POLICY "update_own_edital_analisado" ON public.edital_analisado
 
 CREATE POLICY "delete_own_edital_analisado" ON public.edital_analisado
     FOR DELETE TO authenticated USING (auth.uid() = user_id);
+
+-- =========================================================================
+-- 7. questoes_resolvidas — Registro de questões sincronizadas da extensão Firefox
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS public.questoes_resolvidas (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    qconcursos_id TEXT,
+    materia_nome TEXT NOT NULL,
+    assunto_nome TEXT,
+    banca TEXT,
+    estilo TEXT,
+    resultado TEXT NOT NULL, -- 'acerto' ou 'erro'
+    materia_id TEXT,
+    aula_id TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+    CONSTRAINT unique_user_qconcursos_resultado UNIQUE (user_id, qconcursos_id, resultado)
+);
+
+ALTER TABLE public.questoes_resolvidas ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "select_questoes_resolvidas" ON public.questoes_resolvidas;
+DROP POLICY IF EXISTS "insert_questoes_resolvidas" ON public.questoes_resolvidas;
+DROP POLICY IF EXISTS "delete_questoes_resolvidas" ON public.questoes_resolvidas;
+
+CREATE POLICY "select_questoes_resolvidas" ON public.questoes_resolvidas
+    FOR SELECT TO public
+    USING (true);
+
+CREATE POLICY "insert_questoes_resolvidas" ON public.questoes_resolvidas
+    FOR INSERT TO public
+    WITH CHECK (true);
+
+CREATE POLICY "delete_questoes_resolvidas" ON public.questoes_resolvidas
+    FOR DELETE TO authenticated
+    USING (auth.uid() = user_id OR public.check_is_super_admin(auth.uid()) = true);
+

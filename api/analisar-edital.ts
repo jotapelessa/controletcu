@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
+import { MODELOS_GEMINI_FALLBACK } from '../src/utils/iaPromptUtils';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -21,7 +22,7 @@ export default async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
+    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-Gemini-Api-Key'
   );
 
   if (req.method === 'OPTIONS') {
@@ -45,18 +46,25 @@ export default async function handler(req: any, res: any) {
       return res.status(401).json({ success: false, error: 'Acesso não autorizado. Sessão inválida ou expirada.' });
     }
 
-    const { editalText } = req.body;
+    const { editalText, contextoPlanoEstudos } = req.body;
     if (!editalText || editalText.trim() === '') {
       return res.status(400).json({ success: false, error: 'O texto do edital não pode estar vazio.' });
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    const apiKey = (req.headers['x-gemini-api-key'] as string) || process.env.GEMINI_API_KEY || process.env.API_KEY;
+
+    if (!apiKey) {
       return res.status(200).json({
         success: true,
         mocked: true,
         error: "⚠️ Chave API (GEMINI_API_KEY) não configurada no servidor. Cadastre sua chave pessoal nas Configurações para realizar a importação direta via navegador!"
       });
     }
+
+    const activeAi = apiKey === process.env.GEMINI_API_KEY ? ai : new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+    });
 
     const prompt = `Você é o Super Analisador de Editais do SuperEstrategico. Sua função é ler o texto completo de um edital de concurso público ou processo seletivo e extrair todas as informações de forma precisa, organizada e estruturada, focando na montagem automática do plano de estudos do aluno.
 
@@ -117,7 +125,7 @@ Texto do Edital para Análise:
 """
 ${editalText}
 """
-
+${typeof contextoPlanoEstudos === 'string' && contextoPlanoEstudos.trim() ? `\nCONTEXTO DO PLANO DE ESTUDOS ATUAL DO ALUNO (cruzamento tópico-a-tópico):\n${contextoPlanoEstudos}\n` : ''}
 Retorne o JSON conforme a estrutura abaixo:
 {
   "identificacao": {
@@ -202,12 +210,35 @@ Retorne o JSON conforme a estrutura abaixo:
   }
 }`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash',
-      contents: prompt
-    });
+    const modelsToTry = [...MODELOS_GEMINI_FALLBACK];
+    let outputText = '';
+    let usageMetadata: any = null;
+    let modeloUtilizado = '';
+    let lastError: any = null;
 
-    const outputText = response.text || '';
+    for (const modelName of modelsToTry) {
+      try {
+        const response = await activeAi.models.generateContent({
+          model: modelName,
+          contents: prompt
+        });
+        if (response && response.text) {
+          outputText = response.text;
+          usageMetadata = response.usageMetadata;
+          modeloUtilizado = modelName;
+          break;
+        }
+      } catch (err: any) {
+        lastError = err;
+        console.warn(`[IA Analisar Edital Servidor] Falha no modelo ${modelName}:`, err.message);
+      }
+    }
+
+    if (!outputText) {
+      if (lastError) throw lastError;
+      throw new Error('Não foi possível analisar o edital com nenhum modelo Gemini disponível.');
+    }
+
     let parsedData = {};
     try {
       parsedData = JSON.parse(outputText);
@@ -220,7 +251,8 @@ Retorne o JSON conforme a estrutura abaixo:
     return res.status(200).json({
       success: true,
       data: parsedData,
-      usageMetadata: response.usageMetadata
+      usageMetadata,
+      modeloUtilizado
     });
 
   } catch (err: any) {

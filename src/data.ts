@@ -1,4 +1,10 @@
 import { Materia, Aula, StatusAula, CicloEstudo, Simulado, LogSessao, RevisaoEspacada } from './types';
+import { obterIndiceDiaHojeBrasilia } from './utils/dateUtils';
+import { isLogTcuLocal, casarMateriaLog } from './utils/historicoMerger';
+import { obterMetricasReconciliadasAula } from './utils/metricasConsolidadas';
+import { getAuditoriaGovRealAulas } from './data/auditoriaGovReal';
+import { getDirConstitucionalRealAulas } from './data/dirConstitucionalReal';
+import { getContabilidadeGeralRealAulas } from './data/contabilidadeGeralReal';
 
 // Dicionário com lista de tópicos ultra-realistas para as 17 matérias da Estratégia TCU
 const TOPICOS_REALISTAS: { [sigla: string]: string[] } = {
@@ -343,12 +349,135 @@ export const INFO_MATERIAS_17: { [id: string]: { nome: string; sigla: string; co
   administracao_publica: { nome: 'Administração Pública', sigla: 'PUB', cor: '#f97316' }
 };
 
+// Registro de tópicos específicos cadastrados detalhadamente
+const TOPICOS_ESPECIFICOS_CADASTRADOS: Record<string, { topicos: any[]; tags?: string[]; sumarioRaw?: string }> = {
+  CEX_01: {
+    tags: ["controle externo", "efs", "intosai", "controle interno"],
+    topicos: [
+      {
+        id: "topico_1_1_hzkws",
+        tags: ["conceito", "controleexterno"],
+        ordem: 1,
+        titulo: "Controle Externo - Conceitos Iniciais e Introdução",
+        concluido: false,
+        paginaFim: 10,
+        paginaInicio: 6
+      },
+      {
+        id: "topico_1_2_mv3e4",
+        tags: ["classificacao", "tiposdecontrole"],
+        ordem: 2,
+        titulo: "Classificação do Controle da Administração Pública",
+        concluido: false,
+        paginaFim: 35,
+        paginaInicio: 11
+      },
+      {
+        id: "topico_1_3_rtmf4",
+        tags: ["efs", "intosai"],
+        ordem: 3,
+        titulo: "Entidades Fiscalizadoras Superiores (EFS)",
+        concluido: false,
+        paginaFim: 48,
+        paginaInicio: 36
+      },
+      {
+        id: "topico_1_4_q9tia",
+        tags: ["controleinterno", "cf88"],
+        ordem: 4,
+        titulo: "Controle Interno na Administração Pública",
+        concluido: false,
+        paginaFim: 106,
+        paginaInicio: 94
+      }
+    ],
+    sumarioRaw: "# Aula 01: Aula 01 - Entidades Fiscalizadoras Superiores (EFS). Sistemas de Controle na Administração Pública Brasileira. Controle Interno.\nTags gerais: controle externo, efs, intosai, controle interno\n\n- [Páginas 6-10] Controle Externo - Conceitos Iniciais e Introdução #conceito #controleexterno\n- [Páginas 11-35] Classificação do Controle da Administração Pública #classificacao #tiposdecontrole\n- [Páginas 36-48] Entidades Fiscalizadoras Superiores (EFS) #efs #intosai\n- [Páginas 94-106] Controle Interno na Administração Pública #controleinterno #cf88"
+  }
+};
+
+// Gerador inteligente de tópicos a partir do título do edital/estratégia
+function gerarTopicosPadraoParaAula(sigla: string, numero: number, tituloCompleto: string) {
+  const chave = `${sigla}_${numero.toString().padStart(2, '0')}`;
+  if (TOPICOS_ESPECIFICOS_CADASTRADOS[chave]) {
+    return TOPICOS_ESPECIFICOS_CADASTRADOS[chave];
+  }
+
+  // Segmenta o título temático em tópicos claros
+  const segmentos = tituloCompleto
+    .split(/\.\s+|\s*;\s*|\s*–\s*|\s*-\s*/)
+    .map(s => s.trim().replace(/^parte\s+\w+/i, '').trim())
+    .filter(s => s.length > 3 && !/^aula\s+\d+/i.test(s));
+
+  const partes = segmentos.length > 0 ? segmentos : [tituloCompleto];
+  let pagAtual = 1;
+  const paginasPorTopico = Math.max(10, Math.floor(60 / partes.length));
+
+  const topicos = partes.map((parte, idx) => {
+    const inicio = pagAtual;
+    const fim = idx === partes.length - 1 ? Math.max(pagAtual + paginasPorTopico, 50) : pagAtual + paginasPorTopico;
+    pagAtual = fim + 1;
+    const tagWord = parte
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]/g, '')
+      .slice(0, 15);
+    return {
+      id: `topico_${numero}_${idx + 1}_${sigla.toLowerCase()}`,
+      ordem: idx + 1,
+      titulo: parte,
+      paginaInicio: inicio,
+      paginaFim: fim,
+      tags: tagWord ? [tagWord] : [],
+      concluido: false
+    };
+  });
+
+  const tags = topicos.flatMap(t => t.tags).filter(Boolean);
+  const sumarioRaw = `# Aula ${numero.toString().padStart(2, '0')}: ${tituloCompleto}\n` +
+    topicos.map(t => `- [Páginas ${t.paginaInicio}-${t.paginaFim}] ${t.titulo}${t.tags.length > 0 ? ' #' + t.tags.join(' #') : ''}`).join('\n');
+
+  return { topicos, tags, sumarioRaw };
+}
+
 // Gerador sistemático de Aulas
 function gerarAulasParaMateria(sigla: string): Aula[] {
+  if (sigla === 'AUD') {
+    return getAuditoriaGovRealAulas();
+  }
+  if (sigla === 'CON') {
+    return getDirConstitucionalRealAulas();
+  }
+  if (sigla === 'CGE') {
+    return getContabilidadeGeralRealAulas();
+  }
   const titulos = TOPICOS_REALISTAS[sigla] || [];
   return titulos.map((titulo, idx) => {
     const numero = idx + 1;
     const id = `${sigla}_${numero.toString().padStart(2, '0')}`;
+    let professor: string | undefined;
+    let modulo: string | undefined;
+
+    if (sigla === 'CON') {
+      if (numero <= 15) {
+        professor = 'Prof. Fábio Ramos';
+        modulo = 'Fábio Ramos';
+      } else {
+        professor = 'Prof. João Trindade';
+        modulo = 'João Trindade';
+      }
+    } else if (sigla === 'ADM') {
+      if (numero <= 22) {
+        professor = 'Prof. Herbert Almeida';
+        modulo = 'Herbert Almeida';
+      } else {
+        professor = 'Prof. Antônio Daud Jr';
+        modulo = 'Antônio Daud Jr';
+      }
+    }
+
+    const { topicos, tags, sumarioRaw } = gerarTopicosPadraoParaAula(sigla, numero, titulo);
+
     return {
       id,
       numero,
@@ -357,7 +486,12 @@ function gerarAulasParaMateria(sigla: string): Aula[] {
       questoesResolvidas: 0,
       questoesAcertadas: 0,
       questoesErradas: 0,
-      horasEstudadas: 0
+      horasEstudadas: 0,
+      professor,
+      modulo,
+      topicos,
+      tags,
+      sumarioRaw
     };
   });
 }
@@ -389,84 +523,14 @@ export const CICLO_PADRAO: CicloEstudo = {
   itemAtualIndice: 0
 };
 
-// Histórico do primeiro simulado
-export const SIMULADOS_ESTATICOS: Simulado[] = [
-  {
-    id: 'sim_1',
-    titulo: 'Simulado Nacional Estratégia (Primeiro Diagnóstico)',
-    data: '2026-05-15',
-    banca: 'Estratégia',
-    totalQuestoes: 100,
-    questoesAcertadas: 65,
-    questoesErradas: 35,
-    desempenhoPorMateria: {
-      'controle_externo': { questoes: 15, acertos: 12, erros: 3 },
-      'afo_dir_financeiro': { questoes: 15, acertos: 10, erros: 5 },
-      'auditoria_gov': { questoes: 15, acertos: 9, erros: 6 },
-      'dir_constitucional': { questoes: 15, acertos: 11, erros: 4 },
-      'dir_administrativo': { questoes: 15, acertos: 10, erros: 5 },
-      'contabilidade_publica': { questoes: 10, acertos: 5, erros: 5 },
-      'analise_dados_ti': { questoes: 10, acertos: 6, erros: 4 },
-      'portugues_redacao': { questoes: 10, acertos: 2, erros: 8 }
-    },
-    observacoes: 'Bom desempenho nas básicas de direito, mas contabilidade pública, português e TI pesaram bastante. Metodologia precisa de ajustes.'
-  }
-];
+// Histórico inicial de simulados (limpo por padrão para não injetar questões fictícias)
+export const SIMULADOS_ESTATICOS: Simulado[] = [];
 
-// Dados Iniciais de Revisão
-export const REVISOES_MOCK: RevisaoEspacada[] = [
-  {
-    id: 'rev_1',
-    materiaId: 'controle_externo',
-    aulaId: 'CEX_01',
-    titulo: 'Revisão: Jurisdição e Competência do Tribunal de Contas',
-    dataCriacao: '2026-06-10T10:00:00Z',
-    dataRevisaoAlvo: '2026-06-11T10:00:00Z',
-    intervaloDias: 1,
-    concluida: false,
-    etapa: 1,
-    historico: [{ data: '2026-06-10T10:00:00Z', status: 'agendada' }]
-  },
-  {
-    id: 'rev_2',
-    materiaId: 'afo_dir_financeiro',
-    aulaId: 'AFO_01',
-    titulo: 'Revisão: Orçamento na CF/88 e Princípios',
-    dataCriacao: '2026-06-04T10:00:00Z',
-    dataRevisaoAlvo: '2026-06-11T10:00:00Z',
-    intervaloDias: 7,
-    concluida: false,
-    etapa: 2,
-    historico: [{ data: '2026-06-04T10:00:00Z', status: 'agendada' }]
-  }
-];
+// Dados Iniciais de Revisão (limpo por padrão)
+export const REVISOES_MOCK: RevisaoEspacada[] = [];
 
-export const HISTORICO_MOCK: LogSessao[] = [
-  {
-    id: 'log_1',
-    data: '2026-06-09T14:30:00Z',
-    materiaId: 'controle_externo',
-    aulaId: 'CEX_01',
-    duracaoMinutos: 90,
-    questoesResolvidas: 15,
-    questoesAcertadas: 12,
-    questoesErradas: 3,
-    tipo: 'Teoria (PDF)',
-    comentarios: 'Concluí leitura do PDF da Aula 01. Exercícios sugeridos resolvidos com bom aproveitamento.'
-  },
-  {
-    id: 'log_2',
-    data: '2026-06-10T16:00:00Z',
-    materiaId: 'afo_dir_financeiro',
-    aulaId: 'AFO_02',
-    duracaoMinutos: 90,
-    questoesResolvidas: 20,
-    questoesAcertadas: 15,
-    questoesErradas: 5,
-    tipo: 'Questões',
-    comentarios: 'Resolução de questões de LDO/LOA.'
-  }
-];
+// Histórico Inicial de Sessões (limpo por padrão)
+export const HISTORICO_MOCK: LogSessao[] = [];
 
 // Função para migrar chaves de localStorage do prefixo legado 'tcu_' para 'superestrategico_'
 function migrateLocalStorageKeys() {
@@ -495,93 +559,700 @@ function migrateLocalStorageKeys() {
 }
 
 // Função auxiliar para validar, completar e mesclar as matérias do usuário com as matérias padrão
+export const MATERIAS_ALIASES: Record<string, string> = {
+  dir_const: 'dir_constitucional',
+  const: 'dir_constitucional',
+  dir_adm: 'dir_administrativo',
+  adm: 'dir_administrativo',
+  aud: 'auditoria_gov',
+  afo: 'afo_dir_financeiro',
+  cex: 'controle_externo',
+  cpb: 'contabilidade_publica',
+  cge: 'contabilidade_geral',
+  ti: 'analise_dados_ti',
+  eco: 'economia_setor_p',
+  por: 'portugues_redacao',
+  ing: 'lingua_inglesa',
+  rlm: 'raciocinio_logico',
+  est: 'estatistica',
+  dir_civil: 'direito_civil',
+  civ: 'direito_civil',
+  dir_processual_civil: 'direito_processual_civil',
+  dir_proc_civil: 'direito_processual_civil',
+  cpc: 'direito_processual_civil',
+  dir_penal: 'direito_penal',
+  pen: 'direito_penal',
+  adm_publica: 'administracao_publica',
+  pub: 'administracao_publica'
+};
+
 export function ajustarEMesclarMaterias(userMaterias: Materia[] | null | undefined): Materia[] {
   if (!userMaterias || !Array.isArray(userMaterias) || userMaterias.length === 0) {
     return MATERIAS_PADRAO;
   }
   try {
-    return MATERIAS_PADRAO.map(defaultMat => {
-      const userMat = userMaterias.find(m => m.id === defaultMat.id);
+    const defaultMateriaIds = new Set(MATERIAS_PADRAO.map(m => m.id));
+    const defaultSiglas = new Set(MATERIAS_PADRAO.map(m => m.sigla?.toUpperCase()).filter(Boolean));
+    const matchedUserMateriaIds = new Set<string>();
+
+    const materiasPadraoMapeadas = MATERIAS_PADRAO.map(defaultMat => {
+      const userMat = userMaterias.find(m => 
+        m && (
+          m.id === defaultMat.id || 
+          MATERIAS_ALIASES[m.id] === defaultMat.id || 
+          (m.sigla && defaultMat.sigla && m.sigla.toUpperCase() === defaultMat.sigla.toUpperCase())
+        )
+      );
       if (!userMat) {
         return defaultMat;
       }
+      matchedUserMateriaIds.add(userMat.id);
 
-      // Preservando o status de progresso das aulas que o usuário já estudou
+      // Migração automática de Auditoria Governamental (AUD) da grade antiga (sem AUD_00) para a grade real do PDF (16 aulas)
+      if (defaultMat.id === 'auditoria_gov' && !userMat.aulas?.some(a => a.id === 'AUD_00')) {
+        return {
+          ...defaultMat,
+          metaAcertos: userMat.metaAcertos ?? defaultMat.metaAcertos,
+          gradeCustomizada: true
+        };
+      }
+
+      // Migração automática de Direito Constitucional (CON) da grade antiga (sem CON_00) para a grade real dos 2 professores (35 aulas)
+      if (defaultMat.id === 'dir_constitucional' && !userMat.aulas?.some(a => a.id === 'CON_00')) {
+        return {
+          ...defaultMat,
+          metaAcertos: userMat.metaAcertos ?? defaultMat.metaAcertos,
+          gradeCustomizada: true
+        };
+      }
+
+      // Se o aluno substituiu a grade desta matéria pela grade real do PDF/NotebookLM, preserva as aulas customizadas sem reinjetar placeholders antigos
+      if (userMat.gradeCustomizada && Array.isArray(userMat.aulas) && userMat.aulas.length > 0) {
+        return {
+          metaAcertos: defaultMat.metaAcertos,
+          ...userMat,
+          id: defaultMat.id,
+          sigla: defaultMat.sigla,
+          nome: defaultMat.nome,
+          cor: defaultMat.cor,
+          aulas: userMat.aulas
+        };
+      }
+
+      // Preservando o status de progresso das aulas que o usuário já estudou e dados customizados (com merge de contadores por tópico)
       const aulasConcatenadas = defaultMat.aulas.map(defaultAula => {
         const userAula = userMat.aulas?.find(a => 
           a.id === defaultAula.id || 
           a.numero === defaultAula.numero
         );
-        return userAula 
-          ? { ...defaultAula, ...userAula, id: defaultAula.id, numero: defaultAula.numero, titulo: defaultAula.titulo } 
-          : defaultAula;
+        if (!userAula) return defaultAula;
+
+        let mergedTopicos = (userAula.topicos && userAula.topicos.length > 0)
+          ? userAula.topicos
+          : (defaultAula.topicos && defaultAula.topicos.length > 0 ? defaultAula.topicos : undefined);
+
+        if (userAula.topicos && userAula.topicos.length > 0 && defaultAula.topicos && defaultAula.topicos.length > 0) {
+          const defTopMap = new Map<string, any>();
+          defaultAula.topicos.forEach((dt: any) => {
+            if (dt && dt.id) defTopMap.set(dt.id, dt);
+            if (dt && dt.ordem !== undefined) defTopMap.set(`ord:${dt.ordem}`, dt);
+          });
+          mergedTopicos = userAula.topicos.map((ut: any) => {
+            const dt = (ut && ut.id && defTopMap.get(ut.id)) || (ut && ut.ordem !== undefined && defTopMap.get(`ord:${ut.ordem}`));
+            if (!dt) return ut;
+            const ac = Math.max(ut.questoesAcertadas || 0, dt.questoesAcertadas || 0);
+            const er = Math.max(ut.questoesErradas || 0, dt.questoesErradas || 0);
+            const res = Math.max(ut.questoesResolvidas || 0, dt.questoesResolvidas || 0, ac + er);
+            return {
+              ...dt,
+              ...ut,
+              concluido: Boolean(ut.concluido),
+              questoesResolvidas: res > 0 ? res : undefined,
+              questoesAcertadas: res > 0 ? ac : undefined,
+              questoesErradas: res > 0 ? er : undefined
+            };
+          });
+        }
+
+        return {
+          ...defaultAula,
+          ...userAula,
+          id: defaultAula.id,
+          numero: defaultAula.numero,
+          titulo: userAula.titulo || defaultAula.titulo,
+          professor: userAula.professor || defaultAula.professor,
+          modulo: userAula.modulo || defaultAula.modulo,
+          topicos: mergedTopicos,
+          tags: (userAula.tags && userAula.tags.length > 0) ? userAula.tags : defaultAula.tags,
+          sumarioRaw: userAula.sumarioRaw || defaultAula.sumarioRaw
+        };
       });
+
+      // Preservar aulas customizadas criadas pelo usuário que não constem nas aulas padrão (com deduplicação)
+      const defaultAulasIds = new Set(defaultMat.aulas.map(a => a.id));
+      const defaultAulasNums = new Set(defaultMat.aulas.map(a => a.numero));
+      const userAulasExtrasRaw = (userMat.aulas || []).filter(a => 
+        !defaultAulasIds.has(a.id) && !defaultAulasNums.has(a.numero)
+      );
+      const seenExtraIds = new Set<string>();
+      const seenExtraNums = new Set<number>();
+      const userAulasExtras: Aula[] = [];
+      for (const a of userAulasExtrasRaw) {
+        if (!a) continue;
+        if (a.id && seenExtraIds.has(a.id)) continue;
+        if (a.numero !== undefined && seenExtraNums.has(a.numero)) continue;
+        if (a.id) seenExtraIds.add(a.id);
+        if (a.numero !== undefined) seenExtraNums.add(a.numero);
+        userAulasExtras.push(a);
+      }
 
       return {
         metaAcertos: defaultMat.metaAcertos,
         ...userMat,
+        id: defaultMat.id, // Preserva ID canônico mesmo se veio de alias legado (ex: dir_const -> dir_constitucional)
         sigla: defaultMat.sigla,
         nome: defaultMat.nome,
         cor: defaultMat.cor,
-        aulas: aulasConcatenadas
+        aulas: [...aulasConcatenadas, ...userAulasExtras]
       };
     });
+
+    // Preservar matérias customizadas criadas pelo usuário que não estejam em MATERIAS_PADRAO (com deduplicação)
+    const seenMateriaIds = new Set<string>(defaultMateriaIds);
+    for (const [aliasKey, canonicalId] of Object.entries(MATERIAS_ALIASES)) {
+      if (defaultMateriaIds.has(canonicalId)) {
+        seenMateriaIds.add(aliasKey);
+      }
+    }
+    const materiasExtras: Materia[] = [];
+    for (const m of userMaterias) {
+      if (!m || !m.id) continue;
+      if (matchedUserMateriaIds.has(m.id)) continue;
+      if (seenMateriaIds.has(m.id)) continue;
+      if (MATERIAS_ALIASES[m.id] && defaultMateriaIds.has(MATERIAS_ALIASES[m.id])) continue;
+      if (m.sigla && defaultSiglas.has(m.sigla.toUpperCase())) continue;
+      seenMateriaIds.add(m.id);
+      materiasExtras.push(m);
+    }
+
+    return [...materiasPadraoMapeadas, ...materiasExtras];
   } catch (e) {
     console.error("Erro ao mesclar materias:", e);
     return MATERIAS_PADRAO;
   }
 }
 
-// Função auxiliar para validar, readequar e completar o ciclo de estudos do usuário
-export function ajustarEMesclarCiclo(userCiclo: CicloEstudo | null | undefined, materiasAtivas: Materia[]): CicloEstudo {
-  if (!userCiclo || typeof userCiclo !== 'object' || !Array.isArray(userCiclo.itens) || userCiclo.itens.length === 0) {
-    return CICLO_PADRAO;
+export interface ResumoAulaLinhaDoTempo {
+  aula: Aula;
+  logsCount: number;
+  ultimaData: string | null;
+  ultimoTipo: string | null;
+  minutosTotais: number;
+  questoesResolvidas: number;
+  questoesAcertadas: number;
+  questoesErradas: number;
+  aproveitamento: number | null;
+  concluida: boolean;
+  emAndamento: boolean;
+  totalTopicosAula: number;
+  topicosConcluidosAula: number;
+  topicosRestantesAula: number;
+  percentualTopicosAula: number;
+}
+
+export interface LinhaDoTempoAulasMateria {
+  aulasEstudadas: ResumoAulaLinhaDoTempo[];
+  ultimaAulaEstudada: ResumoAulaLinhaDoTempo | null;
+  aulaAtual: Aula | null;
+  aulaAtualResumo: ResumoAulaLinhaDoTempo | null;
+  aulasFuturas: Aula[];
+  proximaAulaFutura: Aula | null;
+  totalAulas: number;
+  totalConcluidas: number;
+  totalEstudadas: number;
+  totalTopicos: number;
+  topicosConcluidos: number;
+  topicosRestantes: number;
+  percentualTopicos: number;
+}
+
+export function obterLinhaDoTempoAulas(
+  materia: Materia | null | undefined,
+  historico: LogSessao[] = [],
+  aulaVinculadaId?: string
+): LinhaDoTempoAulasMateria {
+  if (!materia || !Array.isArray(materia.aulas) || materia.aulas.length === 0) {
+    return {
+      aulasEstudadas: [],
+      ultimaAulaEstudada: null,
+      aulaAtual: null,
+      aulaAtualResumo: null,
+      aulasFuturas: [],
+      proximaAulaFutura: null,
+      totalAulas: 0,
+      totalConcluidas: 0,
+      totalEstudadas: 0,
+      totalTopicos: 0,
+      topicosConcluidos: 0,
+      topicosRestantes: 0,
+      percentualTopicos: 0
+    };
   }
-  try {
-    const ciclo = { ...userCiclo };
-    if (typeof ciclo.itemAtualIndice !== 'number') {
-      ciclo.itemAtualIndice = 0;
+
+  // Tríade de Isolamento: apenas logs formais do TCU Local pertencentes à disciplina alimentam a linha do tempo do edital
+  const logsMateria = (historico || []).filter(h => isLogTcuLocal(h) && casarMateriaLog(materia, h.materiaId));
+
+  const resumos: ResumoAulaLinhaDoTempo[] = materia.aulas.map(aula => {
+    const logsAula = logsMateria.filter(l => l.aulaId === aula.id);
+    let ultimoLog: LogSessao | null = null;
+    for (const lg of logsAula) {
+      if (!ultimoLog || new Date(lg.data || 0).getTime() >= new Date(ultimoLog.data || 0).getTime()) {
+        ultimoLog = lg;
+      }
     }
 
-    // Filtrar apenas itens com matérias ativas
-    const materiasIdsExistentes = materiasAtivas.map(m => m.id);
-    let validItens = ciclo.itens.filter(it => materiasIdsExistentes.includes(it.materiaId));
+    const minHist = logsAula.reduce((acc, l) => acc + (Number(l.duracaoMinutos) || 0), 0);
+    const minAula = Math.round((Number(aula.horasEstudadas) || 0) * 60);
+    const minutosTotais = Math.max(minHist, minAula);
 
-    if (validItens.length === 0) {
-      return CICLO_PADRAO;
+    const metricasAula = obterMetricasReconciliadasAula(aula, logsMateria);
+    const questoesResolvidas = metricasAula.questoesResolvidas;
+    const questoesAcertadas = metricasAula.questoesAcertadas;
+    const questoesErradas = metricasAula.questoesErradas;
+    const aproveitamento = questoesResolvidas > 0 ? metricasAula.taxaAcerto : null;
+
+    // Regra de Integridade Unificada (ACH-F5-03 & ACH-F8-01/02):
+    // Se o aluno iniciou a marcação individual de subtópicos ou registrou questões em subtópicos e ainda restam subtópicos pendentes, a aula segue Em Andamento.
+    const temAlgumTopicoAtivo = Boolean(
+      aula.topicos &&
+      aula.topicos.length > 0 &&
+      aula.topicos.some(t => Boolean(t.concluido) || (Number(t.questoesResolvidas) || 0) > 0 || (Number(t.questoesAcertadas) || 0) > 0 || (Number(t.questoesErradas) || 0) > 0)
+    );
+    const temTopicosParciaisPendentes = Boolean(
+      aula.topicos &&
+      aula.topicos.length > 0 &&
+      temAlgumTopicoAtivo &&
+      aula.topicos.some(t => !t.concluido)
+    );
+    const temAlgumTopicoConcluido = Boolean(aula.topicos && aula.topicos.length > 0 && aula.topicos.some(t => t.concluido));
+    const concluida = (aula.status === StatusAula.Concluido) && !temTopicosParciaisPendentes;
+    const emAndamento =
+      !concluida &&
+      (aula.status !== StatusAula.NaoIniciado ||
+        temTopicosParciaisPendentes ||
+        temAlgumTopicoConcluido ||
+        temAlgumTopicoAtivo ||
+        logsAula.length > 0 ||
+        minutosTotais > 0 ||
+        questoesResolvidas > 0 ||
+        (aula.progressoPercentual !== undefined && aula.progressoPercentual > 0) ||
+        (aula.paginasLidas !== undefined && aula.paginasLidas > 0));
+
+    const totalTopicosAula = Array.isArray(aula.topicos) ? aula.topicos.length : 0;
+    const topicosMarcadosCount = Array.isArray(aula.topicos) ? aula.topicos.filter(t => Boolean(t.concluido)).length : 0;
+    const topicosConcluidosAula = concluida ? totalTopicosAula : topicosMarcadosCount;
+    const topicosRestantesAula = Math.max(0, totalTopicosAula - topicosConcluidosAula);
+    const percentualTopicosAula = totalTopicosAula > 0
+      ? Math.round((topicosConcluidosAula / totalTopicosAula) * 100)
+      : (concluida ? 100 : 0);
+
+    return {
+      aula,
+      logsCount: logsAula.length,
+      ultimaData: ultimoLog?.data || aula.dataConclusao || null,
+      ultimoTipo: ultimoLog?.tipo || null,
+      minutosTotais,
+      questoesResolvidas,
+      questoesAcertadas,
+      questoesErradas,
+      aproveitamento,
+      concluida,
+      emAndamento,
+      totalTopicosAula,
+      topicosConcluidosAula,
+      topicosRestantesAula,
+      percentualTopicosAula
+    };
+  });
+
+  const aulasEstudadas = resumos.filter(r => r.concluida || r.emAndamento);
+
+  let ultimaAulaEstudada: ResumoAulaLinhaDoTempo | null = null;
+  for (const r of aulasEstudadas) {
+    if (!ultimaAulaEstudada) {
+      ultimaAulaEstudada = r;
+    } else {
+      const tA = r.ultimaData ? new Date(r.ultimaData).getTime() : 0;
+      const tB = ultimaAulaEstudada.ultimaData ? new Date(ultimaAulaEstudada.ultimaData).getTime() : 0;
+      if (tA > tB || (tA === tB && r.aula.numero >= ultimaAulaEstudada.aula.numero)) {
+        ultimaAulaEstudada = r;
+      }
     }
+  }
 
-    // Reordenar os índices Ordem e sanitizar tempoMinutos contra NaN
-    validItens = validItens.map((it, idx) => ({
-      ...it,
-      tempoMinutos: (Number.isFinite(it.tempoMinutos) && it.tempoMinutos > 0) ? Math.round(it.tempoMinutos) : 90,
-      Ordem: idx + 1
-    }));
+  const pendentes = resumos.filter(r => !r.concluida);
+  let aulaAtualResumo: ResumoAulaLinhaDoTempo | null = null;
 
-    ciclo.itens = validItens;
+  if (aulaVinculadaId) {
+    aulaAtualResumo = pendentes.find(r => r.aula.id === aulaVinculadaId) || null;
+  }
+  // Retenção estrita (Requisito 2 / ACH-F8-02): Se a última aula estudada ainda não foi 100% concluída (ex.: Aula 04 com 9/20 tópicos concluídos e 11 restantes),
+  // manter estritamente nela no próximo ciclo até que todos os seus tópicos sejam concluídos!
+  if (!aulaAtualResumo && ultimaAulaEstudada && !ultimaAulaEstudada.concluida) {
+    aulaAtualResumo = pendentes.find(r => r.aula.id === ultimaAulaEstudada!.aula.id) || null;
+  }
+  if (!aulaAtualResumo) {
+    aulaAtualResumo = pendentes.find(r => r.topicosConcluidosAula > 0 && r.topicosRestantesAula > 0) || null;
+  }
+  if (!aulaAtualResumo) {
+    // Prioriza aula já iniciada/em andamento, senão a primeira não concluída na sequência do edital
+    aulaAtualResumo = pendentes.find(r => r.emAndamento) || pendentes[0] || resumos[resumos.length - 1] || null;
+  }
 
-    if (ciclo.itemAtualIndice >= ciclo.itens.length) {
-      ciclo.itemAtualIndice = 0;
+  const aulaAtual = aulaAtualResumo ? aulaAtualResumo.aula : null;
+
+  // Aulas futuras: aulas não concluídas após a aulaAtual (e demais não concluídas restantes na ordem do edital)
+  const futurasAposAtual = pendentes
+    .filter(r => aulaAtual && r.aula.id !== aulaAtual.id && r.aula.numero > aulaAtual.numero)
+    .map(r => r.aula);
+  const futurasAnterioresNaoConcluidas = pendentes
+    .filter(r => aulaAtual && r.aula.id !== aulaAtual.id && r.aula.numero <= aulaAtual.numero)
+    .map(r => r.aula);
+  const aulasFuturas = [...futurasAposAtual, ...futurasAnterioresNaoConcluidas];
+
+  const totalTopicos = resumos.reduce((acc, r) => acc + r.totalTopicosAula, 0);
+  const topicosConcluidos = resumos.reduce((acc, r) => acc + r.topicosConcluidosAula, 0);
+  const topicosRestantes = Math.max(0, totalTopicos - topicosConcluidos);
+  const percentualTopicos = totalTopicos > 0 ? Math.round((topicosConcluidos / totalTopicos) * 100) : 0;
+
+  return {
+    aulasEstudadas,
+    ultimaAulaEstudada,
+    aulaAtual,
+    aulaAtualResumo,
+    aulasFuturas,
+    proximaAulaFutura: aulasFuturas[0] || null,
+    totalAulas: materia.aulas.length,
+    totalConcluidas: resumos.filter(r => r.concluida).length,
+    totalEstudadas: aulasEstudadas.length,
+    totalTopicos,
+    topicosConcluidos,
+    topicosRestantes,
+    percentualTopicos
+  };
+}
+
+const DIAS_SEMANA_NOMES = [
+  'Segunda-feira',
+  'Terça-feira',
+  'Quarta-feira',
+  'Quinta-feira',
+  'Sexta-feira',
+  'Sábado',
+  'Domingo'
+];
+
+// Extrai a ordem do dia atual e os minutos diários exatos de cada matéria a partir do /cronograma (superestrategico_planejamento_semanal)
+export function obterTemposEOrdemDoPlanejamento(
+  materiasAtivas: Materia[] = MATERIAS_PADRAO,
+  planejamentoOpcional?: any
+): {
+  ordemIds: string[];
+  temposDiarios: Record<string, number>;
+  hojeIdx: number;
+  diaNome: string;
+  metaMinutosHoje: number;
+  planejamento: any | null;
+} {
+  const hojeIdx = obterIndiceDiaHojeBrasilia();
+  const diaNome = DIAS_SEMANA_NOMES[hojeIdx] || 'Hoje';
+
+  let plan: any = planejamentoOpcional || null;
+  if (!plan) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem('superestrategico_planejamento_semanal');
+        if (raw) plan = JSON.parse(raw);
+      }
+    } catch {
+      plan = null;
     }
+  }
 
-    // Enxertar matérias que porventura estejam faltando no ciclo
-    const materiasIdsNoCiclo = ciclo.itens.map(it => it.materiaId);
-    const materiasFaltantes = materiasAtivas.filter(m => !materiasIdsNoCiclo.includes(m.id));
+  const validMaterias = Array.isArray(materiasAtivas) && materiasAtivas.length > 0 ? materiasAtivas : MATERIAS_PADRAO;
+  const todosIds = validMaterias.map(m => m.id);
 
-    if (materiasFaltantes.length > 0) {
-      materiasFaltantes.forEach((m, index) => {
-        ciclo.itens.push({
-          id: `ic_new_${index}_${Date.now()}`,
-          materiaId: m.id,
-          tempoMinutos: 90,
-          Ordem: ciclo.itens.length + 1
+  // Pesos padrão caso não existam no planejamento
+  const pesosPadrao: Record<string, number> = {};
+  validMaterias.forEach(m => {
+    if (m.id === 'controle_externo' || m.id === 'afo_dir_financeiro') pesosPadrao[m.id] = 5;
+    else if (m.id === 'analise_dados_ti' || m.id === 'auditoria_gov' || m.id === 'contabilidade_publica') pesosPadrao[m.id] = 4;
+    else if (m.id === 'dir_constitucional' || m.id === 'dir_administrativo' || m.id === 'contabilidade_geral') pesosPadrao[m.id] = 3;
+    else pesosPadrao[m.id] = 2;
+  });
+
+  const diasAtivos: boolean[] =
+    plan && Array.isArray(plan.diasAtivos) && plan.diasAtivos.length === 7
+      ? plan.diasAtivos
+      : [true, true, true, true, true, true, false];
+
+  const totalDiasEstudo = Math.max(1, diasAtivos.filter(Boolean).length);
+  const cargaSemanalSegura =
+    plan && Number.isFinite(plan.cargaHorariaSemanal) && plan.cargaHorariaSemanal > 0
+      ? Number(plan.cargaHorariaSemanal)
+      : 30;
+
+  const minutosPorDiaPadrao = Math.round((cargaSemanalSegura * 60) / totalDiasEstudo);
+  const tempoPorDiaCorreto: Record<number, number> = {};
+  let totalMinutosSemanaisCalculados = 0;
+
+  diasAtivos.forEach((ativo, idx) => {
+    if (!ativo) {
+      tempoPorDiaCorreto[idx] = 0;
+    } else {
+      const val = Number(plan?.tempoPorDia?.[idx]);
+      tempoPorDiaCorreto[idx] = Number.isFinite(val) && val > 0 ? val : minutosPorDiaPadrao;
+      totalMinutosSemanaisCalculados += tempoPorDiaCorreto[idx];
+    }
+  });
+
+  const minutosSemanaisTotais =
+    Number.isFinite(totalMinutosSemanaisCalculados) && totalMinutosSemanaisCalculados > 0
+      ? totalMinutosSemanaisCalculados
+      : cargaSemanalSegura * 60;
+
+  const pesoMaterias: Record<string, number> = {
+    ...pesosPadrao,
+    ...(plan?.pesoMaterias && typeof plan.pesoMaterias === 'object' ? plan.pesoMaterias : {})
+  };
+
+  const tipoDivisao: 'igual' | 'peso' | 'blocos' = plan?.tipoDivisao || 'peso';
+  const tamanhoBloco = Number(plan?.tamanhoBlocoMinutos) || 90;
+  const minutosCustomizados: Record<string, number> =
+    plan?.minutosCustomizados && typeof plan.minutosCustomizados === 'object' ? plan.minutosCustomizados : {};
+
+  const idsSelecionadosPlanejamento =
+    plan && Array.isArray(plan.materiasAtivas) && plan.materiasAtivas.length > 0
+      ? plan.materiasAtivas.filter((id: string) => todosIds.includes(id))
+      : todosIds;
+
+  const materiasCalculo = validMaterias.filter(m => idsSelecionadosPlanejamento.includes(m.id));
+  const listaBase = materiasCalculo.length > 0 ? materiasCalculo : validMaterias;
+
+  const temposDiarios: Record<string, number> = {};
+
+  if (tipoDivisao === 'igual') {
+    const minPorMateria = minutosSemanaisTotais / Math.max(1, listaBase.length);
+    validMaterias.forEach(m => {
+      temposDiarios[m.id] = Math.max(15, Math.round(minPorMateria / totalDiasEstudo));
+    });
+  } else if (tipoDivisao === 'blocos') {
+    const totalBlocos = Math.max(1, Math.floor(minutosSemanaisTotais / tamanhoBloco));
+    const somaPesos = listaBase.reduce((acc, m) => acc + (Number.isFinite(pesoMaterias[m.id]) ? pesoMaterias[m.id] : 3), 0) || 1;
+    let blocosAtribuidos = 0;
+    const brutos = listaBase.map(m => {
+      const p = Number.isFinite(pesoMaterias[m.id]) ? pesoMaterias[m.id] : 3;
+      const ideal = totalBlocos * (p / somaPesos);
+      const real = Math.floor(ideal);
+      blocosAtribuidos += real;
+      return { id: m.id, ideal, real };
+    });
+    const restantes = totalBlocos - blocosAtribuidos;
+    const ordenados = [...brutos].sort((a, b) => (b.ideal - b.real) - (a.ideal - a.real));
+    for (let i = 0; i < restantes; i++) {
+      const item = ordenados[i % ordenados.length];
+      if (item) item.real += 1;
+    }
+    brutos.forEach(b => {
+      const minsSem = b.real * tamanhoBloco;
+      temposDiarios[b.id] = Math.max(15, Math.round(minsSem / totalDiasEstudo));
+    });
+  } else {
+    const somaPesos = listaBase.reduce((acc, m) => acc + (Number.isFinite(pesoMaterias[m.id]) ? pesoMaterias[m.id] : 3), 0) || 1;
+    validMaterias.forEach(m => {
+      const p = Number.isFinite(pesoMaterias[m.id]) ? pesoMaterias[m.id] : 3;
+      const minsSem = minutosSemanaisTotais * (p / somaPesos);
+      temposDiarios[m.id] = Math.max(15, Math.round(minsSem / totalDiasEstudo));
+    });
+  }
+
+  // Aplicar overrides de minutosCustomizados (minutos semanais -> minutos diários)
+  validMaterias.forEach(m => {
+    const customSem = minutosCustomizados[m.id];
+    if (customSem !== undefined && Number.isFinite(customSem) && customSem > 0) {
+      temposDiarios[m.id] = Math.max(15, Math.round(customSem / totalDiasEstudo));
+    }
+    if (!Number.isFinite(temposDiarios[m.id]) || temposDiarios[m.id] <= 0) {
+      temposDiarios[m.id] = plan ? 60 : 90;
+    }
+  });
+
+  // Ordem das disciplinas: prioriza a distribuição do dia atual no /cronograma, seguida das demais por peso/ordem padrão
+  const distHojeRaw: string[] = Array.isArray(plan?.distribuicaoDias?.[hojeIdx])
+    ? plan.distribuicaoDias[hojeIdx]
+    : [];
+  const ordemIds: string[] = [];
+  distHojeRaw.forEach(id => {
+    if (todosIds.includes(id) && !ordemIds.includes(id)) {
+      ordemIds.push(id);
+    }
+  });
+
+  // Se o dia de hoje (ex.: Domingo) estiver vazio no cronograma, procura o primeiro dia ativo com distribuição
+  if (ordemIds.length === 0 && plan?.distribuicaoDias) {
+    for (let d = 0; d < 7; d++) {
+      const listaDia = plan.distribuicaoDias[d];
+      if (Array.isArray(listaDia) && listaDia.length > 0) {
+        listaDia.forEach((id: string) => {
+          if (todosIds.includes(id) && !ordemIds.includes(id)) {
+            ordemIds.push(id);
+          }
         });
+        if (ordemIds.length > 0) break;
+      }
+    }
+  }
+
+  // Garantir que todas as 17 matérias ativas estejam presentes
+  todosIds.forEach(id => {
+    if (!ordemIds.includes(id)) {
+      ordemIds.push(id);
+    }
+  });
+
+  const metaMinutosHoje =
+    tempoPorDiaCorreto[hojeIdx] > 0
+      ? tempoPorDiaCorreto[hojeIdx]
+      : Object.values(temposDiarios).reduce((a, b) => a + b, 0);
+
+  return {
+    ordemIds,
+    temposDiarios,
+    hojeIdx,
+    diaNome,
+    metaMinutosHoje,
+    planejamento: plan
+  };
+}
+
+// Função auxiliar para validar, readequar e completar o ciclo de estudos do usuário com todas as 17 matérias e metas do /cronograma
+export function ajustarEMesclarCiclo(
+  userCiclo: CicloEstudo | null | undefined,
+  materiasAtivas: Materia[] = MATERIAS_PADRAO,
+  planejamentoOpcional?: any,
+  forcarOrdemDoCronograma = false
+): CicloEstudo {
+  const validMaterias = Array.isArray(materiasAtivas) && materiasAtivas.length > 0 ? materiasAtivas : MATERIAS_PADRAO;
+  const { ordemIds, temposDiarios, planejamento } = obterTemposEOrdemDoPlanejamento(validMaterias, planejamentoOpcional);
+  const temPlanejamento = Boolean(planejamento);
+
+  const construirCicloCompletoPadrao = (indiceInicial = 0): CicloEstudo => ({
+    id: userCiclo?.id || CICLO_PADRAO.id,
+    nome: userCiclo?.nome || CICLO_PADRAO.nome,
+    itens: ordemIds.map((materiaId, idx) => ({
+      id: `ic_${idx + 1}`,
+      materiaId,
+      tempoMinutos: temposDiarios[materiaId] || 90,
+      Ordem: idx + 1
+    })),
+    itemAtualIndice: Math.min(Math.max(0, indiceInicial), Math.max(0, ordemIds.length - 1))
+  });
+
+  if (!userCiclo || typeof userCiclo !== 'object' || !Array.isArray(userCiclo.itens) || userCiclo.itens.length === 0) {
+    return construirCicloCompletoPadrao(0);
+  }
+
+  try {
+    const materiasIdsExistentes = new Set(validMaterias.map(m => m.id));
+    const indiceOriginal = typeof userCiclo.itemAtualIndice === 'number' && Number.isFinite(userCiclo.itemAtualIndice)
+      ? userCiclo.itemAtualIndice
+      : 0;
+    const materiaAtivaOriginalId = userCiclo.itens[indiceOriginal]?.materiaId;
+
+    // 1. Filtrar IDs inválidos (ex: "aud"), normalizar aliases para canonical IDs e deduplicar por materiaId
+    const vistos = new Set<string>();
+    const itensValidosUnicos = userCiclo.itens.filter(it => {
+      if (!it || typeof it.materiaId !== 'string') {
+        return false;
+      }
+      const canonicalId = MATERIAS_ALIASES[it.materiaId] || it.materiaId;
+      if (!materiasIdsExistentes.has(canonicalId)) {
+        return false;
+      }
+      if (vistos.has(canonicalId)) {
+        return false;
+      }
+      vistos.add(canonicalId);
+      it.materiaId = canonicalId;
+      return true;
+    });
+
+    if (itensValidosUnicos.length === 0) {
+      return construirCicloCompletoPadrao(0);
+    }
+
+    // 2. Se o ciclo estava truncado/incompleto (menos de 17 matérias) ou se foi solicitado alinhar com a ordem do /cronograma,
+    // ordenamos todas as 17 disciplinas exatamente pela ordem de hoje no /cronograma
+    const cicloEstavaTruncado = itensValidosUnicos.length < validMaterias.length;
+    const mapaExistentes = new Map(itensValidosUnicos.map(it => [it.materiaId, it]));
+
+    let listaFinalIds: string[];
+    if (cicloEstavaTruncado || forcarOrdemDoCronograma) {
+      listaFinalIds = [...ordemIds];
+    } else {
+      listaFinalIds = itensValidosUnicos.map(it => it.materiaId);
+      ordemIds.forEach(id => {
+        if (!listaFinalIds.includes(id)) {
+          listaFinalIds.push(id);
+        }
       });
     }
-    return ciclo;
+
+    const itensFinais = listaFinalIds.map((materiaId, idx) => {
+      const existente = mapaExistentes.get(materiaId);
+      const tempoDoCronograma = temposDiarios[materiaId];
+      const tempoExistenteValido =
+        existente && Number.isFinite(existente.tempoMinutos) && existente.tempoMinutos >= 15
+          ? Math.round(existente.tempoMinutos)
+          : null;
+
+      // Se há planejamento semanal configurado (ou se o item não tinha tempo válido / estava no default 90), aplica o tempo diário do cronograma
+      const tempoFinal =
+        temPlanejamento && Number.isFinite(tempoDoCronograma) && tempoDoCronograma > 0
+          ? tempoDoCronograma
+          : (tempoExistenteValido ?? tempoDoCronograma ?? 90);
+
+      return {
+        id: existente?.id && existente.id !== 'i1' ? existente.id : `ic_${idx + 1}`,
+        materiaId,
+        tempoMinutos: tempoFinal,
+        Ordem: idx + 1
+      };
+    });
+
+    // Preservar ponteiro na matéria que estava selecionada (se válida), com clamp seguro em [0, itensFinais.length - 1]
+    let novoIndice = indiceOriginal;
+    const matAtivaCanonical = materiaAtivaOriginalId ? (MATERIAS_ALIASES[materiaAtivaOriginalId] || materiaAtivaOriginalId) : undefined;
+    if (matAtivaCanonical && materiasIdsExistentes.has(matAtivaCanonical)) {
+      const idxEncontrado = itensFinais.findIndex(it => it.materiaId === matAtivaCanonical);
+      if (idxEncontrado >= 0) {
+        novoIndice = idxEncontrado;
+      }
+    }
+    if (novoIndice < 0 || novoIndice >= itensFinais.length) {
+      novoIndice = 0;
+    }
+
+    return {
+      ...userCiclo,
+      id: userCiclo.id && userCiclo.id !== 'c1' ? userCiclo.id : CICLO_PADRAO.id,
+      nome: userCiclo.nome || CICLO_PADRAO.nome,
+      itens: itensFinais,
+      itemAtualIndice: novoIndice
+    };
   } catch (e) {
     console.error("Erro ao mesclar ciclo:", e);
-    return CICLO_PADRAO;
+    return construirCicloCompletoPadrao(0);
   }
 }
 
@@ -590,14 +1261,11 @@ export function carregarDadosIniciais() {
   // Executar migração antes de carregar
   migrateLocalStorageKeys();
 
-  const initialized = localStorage.getItem('superestrategico_initialized');
   const materiasRaw = localStorage.getItem('superestrategico_materias');
   const cicloRaw = localStorage.getItem('superestrategico_ciclo');
   const simuladosRaw = localStorage.getItem('superestrategico_simulados');
   const revisoesRaw = localStorage.getItem('superestrategico_revisoes');
   const historicoRaw = localStorage.getItem('superestrategico_historico');
-
-  const isFirstRun = !initialized;
 
   let materias: Materia[] = MATERIAS_PADRAO;
   if (materiasRaw) {
@@ -609,13 +1277,13 @@ export function carregarDadosIniciais() {
     }
   }
 
-  let ciclo: CicloEstudo = CICLO_PADRAO;
+  let ciclo: CicloEstudo = ajustarEMesclarCiclo(CICLO_PADRAO, materias);
   if (cicloRaw) {
     try {
       const userCicloParsed = JSON.parse(cicloRaw) as CicloEstudo;
       ciclo = ajustarEMesclarCiclo(userCicloParsed, materias);
     } catch (e) {
-      ciclo = CICLO_PADRAO;
+      ciclo = ajustarEMesclarCiclo(CICLO_PADRAO, materias);
     }
   }
 
@@ -625,32 +1293,50 @@ export function carregarDadosIniciais() {
     simulados: (() => {
       if (simuladosRaw) {
         try {
-          return JSON.parse(simuladosRaw);
+          const parsed = JSON.parse(simuladosRaw);
+          // Purga simulado mockado sim_1 caso persista no localStorage
+          return Array.isArray(parsed) ? parsed.filter((s: Simulado) => s.id !== 'sim_1') : [];
         } catch (e) {
           console.error("Erro ao parsear simulados:", e);
         }
       }
-      return isFirstRun ? SIMULADOS_ESTATICOS : [];
+      return [];
     })(),
     revisoes: (() => {
       if (revisoesRaw) {
         try {
-          return JSON.parse(revisoesRaw);
+          const parsed = JSON.parse(revisoesRaw);
+          // Purga revisões mockadas de Junho/2026 caso persistam no localStorage
+          return Array.isArray(parsed) ? parsed.filter((r: RevisaoEspacada) => r.id !== 'rev_1' && r.id !== 'rev_2') : [];
         } catch (e) {
           console.error("Erro ao parsear revisoes:", e);
         }
       }
-      return isFirstRun ? REVISOES_MOCK : [];
+      return [];
     })(),
     historico: (() => {
       if (historicoRaw) {
         try {
-          return JSON.parse(historicoRaw);
+          const parsed = JSON.parse(historicoRaw);
+          return Array.isArray(parsed)
+            ? parsed.filter((l: LogSessao) => {
+                if (!l) return false;
+                if (l.id === 'log_1' || l.id === 'log_2' || l.id === 'log_1793910525590_0_uxp47' || l.id === 'qc_1794051338794_o8hw0') return false;
+                if (l.id.startsWith('qc_') && l.comentarios && l.comentarios.includes('Q_HTTP_ONDA5_')) return false;
+                if (l.tipo === 'Flashcards') {
+                  const idStr = String(l.id || '');
+                  if (idStr.startsWith('log_sim_') || idStr.startsWith('sim_seeder_')) return false;
+                  const isNative = l.origem === 'superflash' || (l as any).source === 'superflash_tcu_android' || idStr.startsWith('superflash_');
+                  return isNative;
+                }
+                return true;
+              })
+            : [];
         } catch (e) {
           console.error("Erro ao parsear historico:", e);
         }
       }
-      return isFirstRun ? HISTORICO_MOCK : [];
+      return [];
     })()
   };
 

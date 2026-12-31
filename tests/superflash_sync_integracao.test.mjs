@@ -28,13 +28,16 @@ console.log('  ✅ Endpoint /api/superflash/sync implementado e validado em serv
 
 // 2. Validar injeção pedagógica no prompt do Gemini (/api/diagnostico)
 console.log('\n2. Validando enriquecimento do prompt da IA Gemini com telemetria FSRS-5...');
+const iaPromptUtilsCode = fs.readFileSync(path.join(ROOT, 'src/utils/iaPromptUtils.ts'), 'utf-8');
 assert.ok(
-  serverCode.includes('### 9. Telemetria do SuperFlash TCU (Flashcards SRS - Algoritmo FSRS-5)'),
-  'Prompt do Gemini em server.ts deve conter a Seção 9 de Telemetria de Flashcards FSRS-5'
+  serverCode.includes('### 9. Telemetria do SuperFlash TCU (Flashcards SRS - Algoritmo FSRS-5)') ||
+  (serverCode.includes('buildCoachPrompt(') && iaPromptUtilsCode.includes('### 9. Telemetria do SuperFlash TCU (Flashcards SRS - Algoritmo FSRS-5)')),
+  'Prompt do Gemini em server.ts deve conter a Seção 9 de Telemetria de Flashcards FSRS-5 (via buildCoachPrompt)'
 );
 assert.ok(
-  serverCode.includes('taxaRetencaoFlashGeral'),
-  'Prompt deve computar taxa geral de retenção ativa FSRS-5'
+  (serverCode.includes('buildFlashcardsResumo(') || (serverCode.includes('buildCoachPrompt(') && iaPromptUtilsCode.includes('buildFlashcardsResumo('))) &&
+  iaPromptUtilsCode.includes('taxaRetencaoFlashGeral'),
+  'Prompt deve computar taxa geral de retenção ativa FSRS-5 via buildFlashcardsResumo compartilhado'
 );
 console.log('  ✅ Telemetria de Flashcards FSRS-5 injetada com sucesso no prompt do Gemini.');
 

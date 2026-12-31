@@ -21,8 +21,42 @@ import AnalisadorEditalTab from './components/AnalisadorEditalTab';
 import EstatisticasDesempenho from './components/EstatisticasDesempenho';
 import JurisprudenciaTCU from './components/JurisprudenciaTCU';
 import { sincronizarRedacoesPendentes, obterHistoricoRedacoes } from './utils/redacaoService';
-import { mergeHistoricoLogs, reconciliarAulasComHistoricoAtivo, resolveCanonicalMateriaId, extractCleanLogId, casarMateriaLog } from './utils/historicoMerger';
+import { mergeHistoricoLogs, reconciliarAulasComHistoricoAtivo, resolveCanonicalMateriaId, extractCleanLogId, casarMateriaLog, isLogTcuLocal } from './utils/historicoMerger';
 import { getHojeBrasiliaStr, formatarDataBrasilia } from './utils/dateUtils';
+import { isAulaConcluidaEfetiva } from './utils/aulaUtils';
+import { determinarStatusAulaReconciliada } from './utils/aulaStatusUtils';
+
+const cleanUndefinedKeys = <T extends Record<string, any>>(obj: T): T => {
+  const cleaned: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) cleaned[k] = v;
+  }
+  return cleaned as T;
+};
+
+const reconciliarPreservandoManuais = (
+  materiasBase: Materia[],
+  histAnterior: LogSessao[],
+  histLimpo: LogSessao[],
+  uid?: string
+): Materia[] => {
+  const cleanIds = new Set((histLimpo || []).map(l => extractCleanLogId(l.id, uid)));
+  const materiasComTombstone = Array.from(
+    new Set(
+      (histAnterior || [])
+        .filter(l => l && l.id && !cleanIds.has(extractCleanLogId(l.id, uid)))
+        .map(l => resolveCanonicalMateriaId(l.materiaId) || l.materiaId)
+        .filter(Boolean)
+    )
+  );
+  let reconciled = reconciliarAulasComHistoricoAtivo(materiasBase, histLimpo, undefined, {
+    preservarStatusManualSemLog: true
+  });
+  if (materiasComTombstone.length > 0) {
+    reconciled = reconciliarAulasComHistoricoAtivo(reconciled, histLimpo, materiasComTombstone);
+  }
+  return reconciled;
+};
 
 export default function App() {
   // Tombstones de logs excluídos para eliminação de efeito zumbi/ressurreição
@@ -41,12 +75,12 @@ export default function App() {
   // Estados Globais da Aplicação (inicializados de forma reconciliada com filtragem de tombstones)
   const [historico, setHistorico] = useState<LogSessao[]>(() => {
     const initHist = carregarDadosIniciais().historico;
-    return mergeHistoricoLogs(initHist, [], undefined, ['log_1793910525590_0_uxp47', 'qc_1794051338794_o8hw0']);
+    return mergeHistoricoLogs(initHist, [], undefined, deletedLogIdsRef.current);
   });
   const [materias, setMaterias] = useState<Materia[]>(() => {
     const init = carregarDadosIniciais();
-    const cleanHist = mergeHistoricoLogs(init.historico, [], undefined, ['log_1793910525590_0_uxp47', 'qc_1794051338794_o8hw0']);
-    return reconciliarAulasComHistoricoAtivo(init.materias, cleanHist);
+    const cleanHist = mergeHistoricoLogs(init.historico, [], undefined, deletedLogIdsRef.current);
+    return reconciliarPreservandoManuais(init.materias, init.historico, cleanHist);
   });
   const [ciclo, setCiclo] = useState<CicloEstudo | null>(() => carregarDadosIniciais().ciclo);
   const [simulados, setSimulados] = useState<Simulado[]>(() => carregarDadosIniciais().simulados);
@@ -157,13 +191,53 @@ export default function App() {
   const syncedLogIds = useRef<Set<string>>(loadPersistedSyncedLogIds());
   // Flag booleana para evitar ciclo de auto-sync durante download/sincronização de dados da nuvem
   const isSyncingFromCloud = useRef(false);
-  // Colunas detectadas como ausentes no schema cache do Supabase (PGRST204)
-  const schemaMissingColumnsRef = useRef<Set<string>>(new Set());
+  // Lock single-flight para evitar concorrência em sendDadosToCloud / refreshSession (rotação de refresh_token)
+  const isSendingToCloudRef = useRef(false);
+  const pendingSendToCloudRef = useRef<{ userId?: string } | null>(null);
+  // Colunas detectadas como ausentes no schema cache do Supabase (PGRST204) — persistido para evitar HTTP 400 repetido
+  const schemaMissingColumnsRef = useRef<Set<string>>((() => {
+    try {
+      const raw = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_schema_missing_cols') : null;
+      const parsed = raw ? JSON.parse(raw) : [];
+      return new Set<string>(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      return new Set<string>();
+    }
+  })());
+  const markSchemaMissingColumn = (col: string) => {
+    schemaMissingColumnsRef.current.add(col);
+    try {
+      localStorage.setItem('superestrategico_schema_missing_cols', JSON.stringify(Array.from(schemaMissingColumnsRef.current)));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
   // Estado de erro de sync visível ao usuário
   const [syncError, setSyncError] = useState<{ friendly: string; technical: string } | null>(null);
   // Estado de sucesso de sync visível ao usuário
   const [showSyncSuccessToast, setShowSyncSuccessToast] = useState(false);
   const syncSuccessTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const [qcToast, setQcToast] = useState<{ questionId: string; resultado: string; materiaSigla?: string } | null>(null);
+  const qcToastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  useEffect(() => {
+    const onQcReceived = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail || !detail.questionId) return;
+      setQcToast({
+        questionId: String(detail.questionId),
+        resultado: String(detail.resultado || 'ACERTO').toUpperCase(),
+        materiaSigla: detail.materiaSigla ? String(detail.materiaSigla) : undefined
+      });
+      if (qcToastTimeoutRef.current) clearTimeout(qcToastTimeoutRef.current);
+      qcToastTimeoutRef.current = setTimeout(() => setQcToast(null), 4000);
+    };
+    window.addEventListener('qconcursos_question_received', onQcReceived);
+    return () => {
+      window.removeEventListener('qconcursos_question_received', onQcReceived);
+      if (qcToastTimeoutRef.current) clearTimeout(qcToastTimeoutRef.current);
+    };
+  }, []);
 
   const isAuthOrRlsError = (err: any): boolean => {
     if (!err) return false;
@@ -428,6 +502,8 @@ export default function App() {
   const serverTimeOffsetRef = useRef<number>(0);
   const lastLiveSyncRevisionRef = useRef<number>(0);
   const lastLiveSyncUpdateMsRef = useRef<number>(0);
+  const lastServerBootIdRef = useRef<string>('');
+  const lastLiveSyncPacketUpdatedAtRef = useRef<number>(0);
   const lastLocalActionMsRef = useRef<number>(0);
   const hasCompletedInitialSyncRef = useRef<boolean>(false);
 
@@ -529,9 +605,12 @@ export default function App() {
       gemini_token_logs: getLocalStorageItemJson('superestrategico_gemini_token_logs') || [],
       planejamento_semanal: getLocalStorageItemJson('superestrategico_planejamento_semanal'),
       data_prova: localStorage.getItem('superestrategico_data_prova') || '2027-06-29T13:00:00',
-      meta_aulas_semana: Math.max(1, Number(localStorage.getItem('superestrategico_meta_aulas_semana')) || 284),
+      meta_aulas_semana: Math.max(1, Number(localStorage.getItem('superestrategico_meta_aulas_semana')) || 6),
+      meta_assertividade: Math.min(100, Math.max(1, Number(localStorage.getItem('superestrategico_meta_assertividade')) || 90)),
       edital_ciclos_fechados: parseInt(localStorage.getItem('superestrategico_edital_ciclos_fechados') || '0', 10),
+      modo_revisao: localStorage.getItem('superestrategico_modo_revisao') || 'ciclo_disciplina',
       flashcards_custom: getLocalStorageItemJson('superestrategico_flashcards_custom') || [],
+      flashcards_inventory: getLocalStorageItemJson('superflash_inventory') || null,
       jurisprudencia_favoritos: getLocalStorageItemJson('superestrategico_jurisprudencia_favoritos') || {},
       redacao_recente: localStorage.getItem('superestrategico_redacao_recente') || '',
       ia_checklist_status: getLocalStorageItemJson('superestrategico_ia_checklist_status') || {},
@@ -611,21 +690,35 @@ export default function App() {
       return;
     }
 
-    const nowMs = Date.now();
-    const localRodando = localStorage.getItem('superestrategico_timer_rodando') === 'true';
-    const hasLocalGabarito = localStorage.getItem('superestrategico_timer_gabarito_multi_aulas') !== null;
+    const prevSyncingFlag = isSyncingFromCloud.current;
+    isSyncingFromCloud.current = true;
+    try {
+      const nowMs = Date.now();
+      const localRodando = localStorage.getItem('superestrategico_timer_rodando') === 'true';
+      const hasLocalGabarito = localStorage.getItem('superestrategico_timer_gabarito_multi_aulas') !== null;
 
-    const shouldUpdateGabarito =
-      scope !== 'timer' ||
-      allowSameDevice ||
-      !hasLocalGabarito;
+      const shouldUpdateGabarito =
+        scope !== 'timer' ||
+        allowSameDevice ||
+        !hasLocalGabarito;
 
-    const shouldUpdateTimer =
-      scope !== 'gabarito' ||
-      allowSameDevice ||
-      localRodando !== Boolean(conf.timer_rodando);
+      // Protege cronômetro local em execução contra snapshots estáticos (scope !== 'timer') com timer parado
+      const incomingStaticOverwriteWhileRunning =
+        localRodando &&
+        scope !== 'timer' &&
+        !allowSameDevice &&
+        conf.timer_rodando === false &&
+        Number(conf.timer_segundos) > 0;
 
-    // 1. Campos de Gabarito e Aula Selecionada
+      const shouldUpdateTimer =
+        !incomingStaticOverwriteWhileRunning &&
+        (
+          scope !== 'gabarito' ||
+          allowSameDevice ||
+          localRodando !== Boolean(conf.timer_rodando)
+        );
+
+      // 1. Campos de Gabarito e Aula Selecionada
     if (shouldUpdateGabarito) {
       if (conf.timer_gabarito_multi_aulas !== undefined && conf.timer_gabarito_multi_aulas !== null) {
         localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', JSON.stringify(conf.timer_gabarito_multi_aulas));
@@ -725,11 +818,23 @@ export default function App() {
       localStorage.setItem('superestrategico_data_prova', conf.data_prova);
     }
     if (conf.meta_aulas_semana !== undefined && conf.meta_aulas_semana !== null) {
-      const safeMeta = Math.max(1, Number(conf.meta_aulas_semana) || 284);
+      const safeMeta = Math.max(1, Number(conf.meta_aulas_semana) || 6);
       localStorage.setItem('superestrategico_meta_aulas_semana', safeMeta.toString());
+    }
+    if (conf.meta_assertividade !== undefined && conf.meta_assertividade !== null && String(conf.meta_assertividade).trim() !== '') {
+      const parsedMetaAssert = Number(conf.meta_assertividade);
+      const safeMetaAssert = Number.isFinite(parsedMetaAssert) ? Math.min(100, Math.max(50, Math.round(parsedMetaAssert))) : 90;
+      const prevMetaAssert = localStorage.getItem('superestrategico_meta_assertividade');
+      localStorage.setItem('superestrategico_meta_assertividade', safeMetaAssert.toString());
+      if (prevMetaAssert !== safeMetaAssert.toString()) {
+        window.dispatchEvent(new Event('superestrategico_config_updated'));
+      }
     }
     if (conf.edital_ciclos_fechados !== undefined && conf.edital_ciclos_fechados !== null) {
       localStorage.setItem('superestrategico_edital_ciclos_fechados', conf.edital_ciclos_fechados.toString());
+    }
+    if (conf.modo_revisao === 'ciclo_disciplina' || conf.modo_revisao === 'ebbinghaus_srs') {
+      localStorage.setItem('superestrategico_modo_revisao', conf.modo_revisao);
     }
     if (conf.flashcards_custom !== undefined && conf.flashcards_custom !== null) {
       localStorage.setItem('superestrategico_flashcards_custom', JSON.stringify(conf.flashcards_custom));
@@ -755,15 +860,47 @@ export default function App() {
       absorverTombstonesRemotos(conf.deleted_log_ids);
     }
     const safeMetaFinal = conf.meta_aulas_semana !== undefined && conf.meta_aulas_semana !== null
-      ? Math.max(1, Number(conf.meta_aulas_semana) || 284)
-      : Math.max(1, Number(localStorage.getItem('superestrategico_meta_aulas_semana')) || 284);
+      ? Math.max(1, Number(conf.meta_aulas_semana) || 6)
+      : Math.max(1, Number(localStorage.getItem('superestrategico_meta_aulas_semana')) || 6);
     window.dispatchEvent(new CustomEvent('superestrategico_dashboard_config_updated', {
       detail: { data_prova: conf.data_prova, meta_aulas_semana: safeMetaFinal, edital_ciclos_fechados: conf.edital_ciclos_fechados }
     }));
 
-    const effectiveScope = shouldUpdateTimer && shouldUpdateGabarito ? 'full' : scope;
-    refreshLiveFocusSummaryFromStorage();
-    window.dispatchEvent(new CustomEvent('superestrategico_remote_sync', { detail: { ...conf, scope: effectiveScope } }));
+      const effectiveScope = shouldUpdateTimer && shouldUpdateGabarito ? 'full' : scope;
+      refreshLiveFocusSummaryFromStorage();
+      window.dispatchEvent(new CustomEvent('superestrategico_remote_sync', { detail: { ...conf, scope: effectiveScope } }));
+    } finally {
+      isSyncingFromCloud.current = prevSyncingFlag;
+    }
+  };
+
+  const mesclarRevisoes = (remoteRevisoes: any[] = [], localRevisoes: any[] = []): RevisaoEspacada[] => {
+    const mergedRevisoesMap = new Map<string, any>();
+    (Array.isArray(remoteRevisoes) ? remoteRevisoes : []).forEach((r: any) => {
+      if (r && r.id) mergedRevisoesMap.set(r.id, r);
+    });
+    (Array.isArray(localRevisoes) ? localRevisoes : []).forEach((local: any) => {
+      if (!local || !local.id) return;
+      const remote = mergedRevisoesMap.get(local.id);
+      if (!remote) {
+        mergedRevisoesMap.set(local.id, local);
+        return;
+      }
+      const localHistLen = Array.isArray(local.historico) ? local.historico.length : 0;
+      const remoteHistLen = Array.isArray(remote.historico) ? remote.historico.length : 0;
+      const localLastTs = localHistLen > 0 ? (new Date(local.historico[localHistLen - 1]?.data || 0).getTime() || 0) : 0;
+      const remoteLastTs = remoteHistLen > 0 ? (new Date(remote.historico[remoteHistLen - 1]?.data || 0).getTime() || 0) : 0;
+
+      const preferLocal =
+        (Boolean(local.concluida) && !Boolean(remote.concluida)) ||
+        (Boolean(local.concluida) === Boolean(remote.concluida) && (local.etapa || 0) > (remote.etapa || 0)) ||
+        (Boolean(local.concluida) === Boolean(remote.concluida) && (local.etapa || 0) === (remote.etapa || 0) && (localLastTs > remoteLastTs || (localLastTs === remoteLastTs && localHistLen > remoteHistLen)));
+
+      if (preferLocal) {
+        mergedRevisoesMap.set(local.id, local);
+      }
+    });
+    return Array.from(mergedRevisoesMap.values());
   };
 
   const mesclarTopicosMateriasComLocal = (incomingMats: Materia[], localMats: Materia[]): Materia[] => {
@@ -837,6 +974,41 @@ export default function App() {
     });
   };
 
+  const syncLocalTimerAnchorFromServer = (timerConf: any, serverNowMs?: number) => {
+    if (!timerConf || !timerConf.timer_rodando || !timerConf.timer_anchor_server_ms || !serverNowMs) {
+      return;
+    }
+    const localRodando = localStorage.getItem('superestrategico_timer_rodando') === 'true';
+    if (!localRodando) return;
+
+    const nowMs = Date.now();
+    const elapsedServerMs = Math.max(0, Number(serverNowMs) - Number(timerConf.timer_anchor_server_ms));
+    const expectedClientAnchorMs = Math.round(nowMs - elapsedServerMs);
+    const baseSec = Number(timerConf.timer_base_segundos ?? timerConf.timer_segundos) || 0;
+    const elapsedSec = Math.floor(elapsedServerMs / 1000);
+    const authSec = timerConf.timer_modo_regressivo
+      ? Math.max(0, baseSec - elapsedSec)
+      : baseSec + elapsedSec;
+
+    const localAnchorMs = parseInt(localStorage.getItem('superestrategico_timer_anchor_ms') || '0', 10) || 0;
+    const localSec = parseInt(localStorage.getItem('superestrategico_timer_segundos') || '0', 10) || 0;
+
+    if (Math.abs(localAnchorMs - expectedClientAnchorMs) > 350 || localSec !== authSec) {
+      const prevSyncingFlag = isSyncingFromCloud.current;
+      isSyncingFromCloud.current = true;
+      try {
+        localStorage.setItem('superestrategico_timer_anchor_ms', expectedClientAnchorMs.toString());
+        localStorage.setItem('superestrategico_timer_base_segundos', baseSec.toString());
+        localStorage.setItem('superestrategico_timer_segundos', authSec.toString());
+        localStorage.setItem('superestrategico_timer_timestamp_ultimo_tick', nowMs.toString());
+        refreshLiveFocusSummaryFromStorage();
+        window.dispatchEvent(new CustomEvent('superestrategico_remote_sync', { detail: { scope: 'timer' } }));
+      } finally {
+        isSyncingFromCloud.current = prevSyncingFlag;
+      }
+    }
+  };
+
   // Aplica pacote autoritativo vindo do Hub Local (SSE ou GET /api/live-sync/state)
   const applyIncomingLiveSyncPacket = (
     packet: any,
@@ -848,7 +1020,17 @@ export default function App() {
       serverTimeOffsetRef.current = Number(packet.serverNowMs) - Date.now();
     }
 
+    // Se o servidor reiniciou (novo serverBootId), reseta o cursor de revisão local para aceitar imediatamente o estado autoritativo
+    if (packet.serverBootId && lastServerBootIdRef.current && packet.serverBootId !== lastServerBootIdRef.current) {
+      lastLiveSyncRevisionRef.current = 0;
+      lastLiveSyncPacketUpdatedAtRef.current = 0;
+    }
+    if (packet.serverBootId) {
+      lastServerBootIdRef.current = String(packet.serverBootId);
+    }
+
     const incomingRev = Number(packet.revision) || 0;
+    const incomingUpdatedAt = Number(packet.updatedAtMs) || 0;
     const isInitialPull = lastLiveSyncRevisionRef.current === 0;
 
     // Protege ações explícitas locais recentes contra sobrescrita por resposta de polling em voo
@@ -856,30 +1038,45 @@ export default function App() {
       return;
     }
 
-    if (incomingRev > 0 && incomingRev < lastLiveSyncRevisionRef.current) {
+    if (
+      incomingRev > 0 &&
+      incomingRev < lastLiveSyncRevisionRef.current &&
+      incomingUpdatedAt <= lastLiveSyncPacketUpdatedAtRef.current
+    ) {
       return;
     }
 
-    // Se a revisão já foi aplicada (ex.: polling de 2s sem novas ações), apenas corrige eventual deriva do cronômetro em execução (>2s)
-    if (incomingRev > 0 && incomingRev === lastLiveSyncRevisionRef.current && !isInitialPull) {
+    // Se a revisão já foi aplicada (ex.: polling de 2s sem novas ações), mantém heartbeat do Hub e corrige eventual deriva (>350ms ou >=1s)
+    if (
+      incomingRev > 0 &&
+      incomingRev === lastLiveSyncRevisionRef.current &&
+      incomingUpdatedAt <= lastLiveSyncPacketUpdatedAtRef.current &&
+      !isInitialPull
+    ) {
+      lastLiveSyncUpdateMsRef.current = Date.now();
       const localRodando = localStorage.getItem('superestrategico_timer_rodando') === 'true';
       if (localRodando && packet.configuracoes?.timer_rodando) {
-        const authSec = Number(packet.configuracoes.timer_segundos) || 0;
-        const localSec = parseInt(localStorage.getItem('superestrategico_timer_segundos') || '0', 10) || 0;
-        if (Math.abs(localSec - authSec) > 2) {
-          aplicarConfiguracoesLocais(packet.configuracoes, 'timer', packet.serverNowMs, true);
-        }
+        syncLocalTimerAnchorFromServer(packet.configuracoes, packet.serverNowMs);
+      } else if (localRodando !== Boolean(packet.configuracoes?.timer_rodando) && !(options?.fromPolling && Date.now() - lastLocalActionMsRef.current < 1500)) {
+        aplicarConfiguracoesLocais(packet.configuracoes, 'timer', packet.serverNowMs, true);
       }
       return;
     }
 
     if (!isInitialPull && !options?.allowSelf && packet.senderDeviceId === deviceIdRef.current) {
       lastLiveSyncRevisionRef.current = Math.max(lastLiveSyncRevisionRef.current, incomingRev);
+      if (incomingUpdatedAt > lastLiveSyncPacketUpdatedAtRef.current) {
+        lastLiveSyncPacketUpdatedAtRef.current = incomingUpdatedAt;
+      }
+      lastLiveSyncUpdateMsRef.current = Date.now();
       return;
     }
 
     if (incomingRev > 0) {
       lastLiveSyncRevisionRef.current = incomingRev;
+    }
+    if (incomingUpdatedAt > lastLiveSyncPacketUpdatedAtRef.current) {
+      lastLiveSyncPacketUpdatedAtRef.current = incomingUpdatedAt;
     }
     lastLiveSyncUpdateMsRef.current = Date.now();
 
@@ -905,8 +1102,9 @@ export default function App() {
         salvarMaterias(effectiveMaterias);
       }
       if (packet.historico && Array.isArray(packet.historico)) {
+        const prevHist = historicoRef.current || [];
         const merged = mergeHistoricoLogs(
-          historicoRef.current,
+          prevHist,
           packet.historico,
           activeUserId,
           deletedLogIdsRef.current
@@ -915,8 +1113,8 @@ export default function App() {
         setHistorico(merged);
         salvarHistorico(merged);
 
-        // Reconciliação determinística imediata das matérias com o histórico saneado
-        const reconciled = reconciliarAulasComHistoricoAtivo(effectiveMaterias, merged);
+        // Reconciliação determinística das matérias preservando conclusões manuais (exceto matérias afetadas por tombstones)
+        const reconciled = reconciliarPreservandoManuais(effectiveMaterias, prevHist, merged, activeUserId);
         effectiveMaterias = reconciled;
         materiasRef.current = reconciled;
         setMaterias(reconciled);
@@ -933,6 +1131,12 @@ export default function App() {
         simuladosRef.current = mergedSimulados;
         setSimulados(mergedSimulados);
         salvarSimulados(mergedSimulados);
+      }
+      if (packet.revisoes && Array.isArray(packet.revisoes)) {
+        const mergedRevisoes = mesclarRevisoes(packet.revisoes, revisoesRef.current || []);
+        revisoesRef.current = mergedRevisoes;
+        setRevisoes(mergedRevisoes);
+        salvarRevisoes(mergedRevisoes);
       }
       if (packet.redacoes && Array.isArray(packet.redacoes)) {
         const mergedRedacoes = [...packet.redacoes];
@@ -995,6 +1199,12 @@ export default function App() {
       );
     }
 
+    if (effectiveScope !== 'gabarito' && effectiveScope !== 'timer') {
+      const prevRawTs = Number(localStorage.getItem('superestrategico_last_sync_time_raw') || 0) || 0;
+      const syncTs = Math.max(prevRawTs, incomingUpdatedAt || Date.now());
+      localStorage.setItem('superestrategico_last_sync_time_raw', String(syncTs));
+    }
+
     setTimeout(() => {
       isSyncingFromCloud.current = false;
     }, 250);
@@ -1038,18 +1248,48 @@ export default function App() {
     }
   };
 
+  const handleIncomingQConcursosIngested = (packet: any) => {
+    if (!packet || !packet.questionId) return;
+    console.log('[SSE] Questão do QConcursos recebida via Live Collector:', packet.questionId, packet.resultado);
+    window.dispatchEvent(new CustomEvent('qconcursos_question_received', { detail: packet }));
+  };
+
   // Busca estado autoritativo em memória no servidor (pull imediato no mount, foco e polling leve de 2s)
   const pullLiveSyncState = async (): Promise<boolean> => {
     try {
       const activeUserId = userSessionRef.current?.user?.id || 'default';
+      const knownRevParam = lastLiveSyncRevisionRef.current > 0 ? `&knownRevision=${lastLiveSyncRevisionRef.current}` : '';
+      const reqStartMs = Date.now();
       const res = await fetch(
-        `/api/live-sync/state?userId=${encodeURIComponent(activeUserId)}&deviceId=${encodeURIComponent(deviceIdRef.current)}`,
+        `/api/live-sync/state?userId=${encodeURIComponent(activeUserId)}&deviceId=${encodeURIComponent(deviceIdRef.current)}${knownRevParam}`,
         { cache: 'no-store' }
       );
       if (!res.ok) return false;
       const data = await res.json();
-      if (data?.serverNowMs && Number.isFinite(data.serverNowMs)) {
-        serverTimeOffsetRef.current = Number(data.serverNowMs) - Date.now();
+      const rttMs = Math.max(0, Date.now() - reqStartMs);
+      const oneWayMs = Math.round(rttMs / 2);
+      const adjustedServerNowMs = data?.serverNowMs && Number.isFinite(data.serverNowMs)
+        ? Number(data.serverNowMs) + oneWayMs
+        : undefined;
+      if (adjustedServerNowMs !== undefined) {
+        serverTimeOffsetRef.current = adjustedServerNowMs - Date.now();
+      }
+      if (data?.serverBootId && lastServerBootIdRef.current && data.serverBootId !== lastServerBootIdRef.current) {
+        lastLiveSyncRevisionRef.current = 0;
+        lastLiveSyncPacketUpdatedAtRef.current = 0;
+        lastServerBootIdRef.current = String(data.serverBootId);
+        // Servidor reiniciou: refaz pull completo sem knownRevision
+        return pullLiveSyncState();
+      }
+      if (data?.serverBootId) {
+        lastServerBootIdRef.current = String(data.serverBootId);
+      }
+      if (data?.unchanged) {
+        lastLiveSyncUpdateMsRef.current = Date.now();
+        if (data.timer && Date.now() - lastLocalActionMsRef.current >= 1500) {
+          syncLocalTimerAnchorFromServer(data.timer, adjustedServerNowMs);
+        }
+        return true;
       }
       if (data?.state) {
         applyIncomingLiveSyncPacket(data.state, { fromPolling: true });
@@ -1094,19 +1334,33 @@ export default function App() {
       payload.materias = materiasRef.current;
       payload.historico = historicoRef.current;
       payload.simulados = simuladosRef.current;
+      payload.revisoes = revisoesRef.current ?? [];
       payload.redacoes = redacoesRef.current ?? [];
       payload.deletedLogIds = Array.from(deletedLogIdsRef.current);
     }
 
     try {
+      const reqStartMs = Date.now();
       const res = await fetch('/api/live-sync/push', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
       const data = await res.json();
-      if (data?.serverNowMs && Number.isFinite(data.serverNowMs)) {
-        serverTimeOffsetRef.current = Number(data.serverNowMs) - Date.now();
+      const rttMs = Math.max(0, Date.now() - reqStartMs);
+      const oneWayMs = Math.round(rttMs / 2);
+      const adjustedServerNowMs = data?.serverNowMs && Number.isFinite(data.serverNowMs)
+        ? Number(data.serverNowMs) + oneWayMs
+        : undefined;
+      if (adjustedServerNowMs !== undefined) {
+        serverTimeOffsetRef.current = adjustedServerNowMs - Date.now();
+      }
+      if (data?.serverBootId) {
+        if (lastServerBootIdRef.current && data.serverBootId !== lastServerBootIdRef.current) {
+          lastLiveSyncRevisionRef.current = 0;
+          lastLiveSyncPacketUpdatedAtRef.current = 0;
+        }
+        lastServerBootIdRef.current = String(data.serverBootId);
       }
       if (data?.revision) {
         lastLiveSyncRevisionRef.current = Math.max(lastLiveSyncRevisionRef.current, Number(data.revision));
@@ -1114,6 +1368,9 @@ export default function App() {
       lastLiveSyncUpdateMsRef.current = Date.now();
       if (data?.ignoredStaleMountPush && data?.state) {
         applyIncomingLiveSyncPacket(data.state, { allowSelf: true });
+      } else if (scope === 'timer' && data?.state?.configuracoes?.timer_rodando) {
+        // Alinha a âncora local do próprio remetente à âncora oficial do servidor (zero lag Desktop <-> PWA)
+        syncLocalTimerAnchorFromServer(data.state.configuracoes, adjustedServerNowMs);
       }
       return data;
     } catch {
@@ -1167,8 +1424,9 @@ export default function App() {
 
     const handleConfigUpdated = () => {
       refreshLiveFocusSummaryFromStorage();
+      if (isSyncingFromCloud.current) return;
       pushLiveSyncState('full', true);
-      if (userSessionRef.current?.user?.id && !isSyncingFromCloud.current) {
+      if (userSessionRef.current?.user?.id) {
         sendDadosToCloud(userSessionRef.current.user.id);
       }
     };
@@ -1201,7 +1459,7 @@ export default function App() {
     return () => {
       clearTimeout(delayDebounceFn);
     };
-  }, [materias, ciclo, simulados, revisoes, historico, userSession]);
+  }, [materias, ciclo, simulados, revisoes, historico, redacoesHistorico, userSession]);
 
   // Conexão em Tempo Real Multi-Dispositivo: Pull Inicial + Polling de 2s + SSE Local + Supabase Realtime + Visibility/Focus
   useEffect(() => {
@@ -1232,10 +1490,23 @@ export default function App() {
         if (packet.serverNowMs && Number.isFinite(packet.serverNowMs)) {
           serverTimeOffsetRef.current = Number(packet.serverNowMs) - Date.now();
         }
-        if (packet.type === 'live_sync_update') {
+        if (packet.type === 'connected') {
+          if (packet.serverBootId) {
+            if (lastServerBootIdRef.current && packet.serverBootId !== lastServerBootIdRef.current) {
+              lastLiveSyncRevisionRef.current = 0;
+              lastLiveSyncPacketUpdatedAtRef.current = 0;
+              lastServerBootIdRef.current = String(packet.serverBootId);
+              pullLiveSyncState();
+            } else {
+              lastServerBootIdRef.current = String(packet.serverBootId);
+            }
+          }
+        } else if (packet.type === 'live_sync_update') {
           applyIncomingLiveSyncPacket(packet);
         } else if (packet.type === 'live_sync_reset') {
           handleIncomingLiveSyncReset(packet);
+        } else if (packet.type === 'qconcursos_question_ingested') {
+          handleIncomingQConcursosIngested(packet);
         }
       } catch {
         // Ignora pacotes malformados
@@ -1302,6 +1573,44 @@ export default function App() {
               setHistorico(merged);
               salvarHistorico(merged);
             }
+            if (newRow.simulados && Array.isArray(newRow.simulados)) {
+              const mergedSimulados = [...newRow.simulados];
+              const existingSimIds = new Set(mergedSimulados.map((s: any) => s.id));
+              (simuladosRef.current || []).forEach(s => {
+                if (!existingSimIds.has(s.id)) {
+                  mergedSimulados.push(s);
+                }
+              });
+              simuladosRef.current = mergedSimulados;
+              setSimulados(mergedSimulados);
+              salvarSimulados(mergedSimulados);
+            }
+            if (newRow.revisoes && Array.isArray(newRow.revisoes)) {
+              const mergedRevisoes = mesclarRevisoes(newRow.revisoes, revisoesRef.current || []);
+              revisoesRef.current = mergedRevisoes;
+              setRevisoes(mergedRevisoes);
+              salvarRevisoes(mergedRevisoes);
+            }
+            const remoteRedacoesRealtime = (newRow.redacoes && Array.isArray(newRow.redacoes) && newRow.redacoes.length > 0)
+              ? newRow.redacoes
+              : (newRow.configuracoes?.redacoes_backup && Array.isArray(newRow.configuracoes.redacoes_backup) ? newRow.configuracoes.redacoes_backup : newRow.redacoes);
+            if (remoteRedacoesRealtime && Array.isArray(remoteRedacoesRealtime)) {
+              const mergedRedacoes = [...remoteRedacoesRealtime];
+              const existingIds = new Set(mergedRedacoes.map((r: any) => r.id));
+              (redacoesRef.current || []).forEach(r => {
+                if (!existingIds.has(r.id)) {
+                  mergedRedacoes.push(r);
+                }
+              });
+              redacoesRef.current = mergedRedacoes;
+              setRedacoesHistorico(mergedRedacoes);
+              try {
+                localStorage.setItem('superestrategico_redacoes_historico', JSON.stringify(mergedRedacoes.slice(0, 30)));
+                window.dispatchEvent(new Event('superestrategico_redacoes_updated'));
+              } catch (e) {
+                console.warn('Erro ao salvar redacoes:', e);
+              }
+            }
             if (newRow.configuracoes) {
               aplicarConfiguracoesLocais(newRow.configuracoes);
             }
@@ -1358,27 +1667,33 @@ export default function App() {
     };
   }, [userSession?.user?.id]);
 
-  // Função para enviar os dados atuais ao Supabase
+  // Função para enviar os dados atuais ao Supabase (serializada via single-flight lock)
   const sendDadosToCloud = async (userId?: string, explicitSession?: any): Promise<boolean> => {
     if (!isSupabaseConfigured) return false;
 
-    // 1. Obter e validar a sessão ativa antes de fazer qualquer chamada
-    const session = (explicitSession && explicitSession.access_token && explicitSession.user?.id)
-      ? explicitSession
-      : await getValidSession();
-    if (!session || !session.access_token || !session.user?.id) {
-      console.warn('sendDadosToCloud cancelado: sessão não encontrada ou expirada no Supabase.');
-      setSyncError({
-        friendly: "Não foi possível validar a sessão com a nuvem. Suas alterações continuam salvas localmente.",
-        technical: "Sessão inválida ou expirada."
-      });
-      return false;
+    if (isSendingToCloudRef.current) {
+      pendingSendToCloudRef.current = { userId };
+      return true;
     }
-
-    let activeUserId = session.user.id;
-    let client = getAuthenticatedClient(session.access_token);
+    isSendingToCloudRef.current = true;
 
     try {
+      // 1. Obter e validar a sessão ativa antes de fazer qualquer chamada
+      const session = (explicitSession && explicitSession.access_token && explicitSession.user?.id)
+        ? explicitSession
+        : await getValidSession();
+      if (!session || !session.access_token || !session.user?.id) {
+        console.warn('sendDadosToCloud cancelado: sessão não encontrada ou expirada no Supabase.');
+        setSyncError({
+          friendly: "Não foi possível validar a sessão com a nuvem. Suas alterações continuam salvas localmente.",
+          technical: "Sessão inválida ou expirada."
+        });
+        return false;
+      }
+
+      let activeUserId = session.user.id;
+      let client = getAuthenticatedClient(session.access_token);
+
       setIsSyncingCloud(true);
       setSyncError(null);
 
@@ -1439,7 +1754,7 @@ export default function App() {
         const missingCol = match ? match[1] : (String(error.message).includes('redacoes') ? 'redacoes' : null);
         if (missingCol && payload[missingCol] !== undefined) {
           console.warn(`[Supabase Sync] Coluna '${missingCol}' ausente em user_data_sync (PGRST204). Aplicando fallback via configuracoes.${missingCol}_backup...`);
-          schemaMissingColumnsRef.current.add(missingCol);
+          markSchemaMissingColumn(missingCol);
           if (!payload.configuracoes) payload.configuracoes = {};
           payload.configuracoes[`${missingCol}_backup`] = payload[missingCol];
           delete payload[missingCol];
@@ -1474,7 +1789,7 @@ export default function App() {
             const match = String(error.message).match(/Could not find the '([^']+)' column of 'user_data_sync'/i);
             const missingCol = match ? match[1] : (String(error.message).includes('redacoes') ? 'redacoes' : null);
             if (missingCol && payload[missingCol] !== undefined) {
-              schemaMissingColumnsRef.current.add(missingCol);
+              markSchemaMissingColumn(missingCol);
               if (!payload.configuracoes) payload.configuracoes = {};
               payload.configuracoes[`${missingCol}_backup`] = payload[missingCol];
               delete payload[missingCol];
@@ -1502,7 +1817,7 @@ export default function App() {
       if (isAuthOrRlsError(error)) {
         console.warn('Erro de RLS/Auth persistiu após tentativa de renovação.');
         setSyncError({
-          friendly: "Erro de autenticação ou permissão na nuvem. Suas alterações continuam salvas localmente.",
+          friendly: "Erro de autenticação ou permissão na nuvem. Faça login novamente para sincronizar (suas alterações continuam salvas localmente).",
           technical: `Erro de RLS/Auth: ${error?.message || '42501'}`
         });
         return false;
@@ -1555,10 +1870,10 @@ export default function App() {
             user_id: activeUserId,
             materia_id: p.materiaId,
             aula_id: p.aulaId || null,
-            duracao_minutos: p.duracaoMinutos ?? 0,
-            questoes_resolvidas: p.questoesResolvidas ?? 0,
-            questoes_acertadas: p.questoesAcertadas ?? 0,
-            questoes_erradas: p.questoesErradas ?? 0,
+            duracao_minutos: Math.max(0, Math.round(Number(p.duracaoMinutos) || 0)),
+            questoes_resolvidas: Math.max(0, Math.round(Number(p.questoesResolvidas) || 0)),
+            questoes_acertadas: Math.max(0, Math.round(Number(p.questoesAcertadas) || 0)),
+            questoes_erradas: Math.max(0, Math.round(Number(p.questoesErradas) || 0)),
             tipo: p.tipo,
             comentarios: p.comentarios || null,
             data: p.data
@@ -1640,6 +1955,14 @@ export default function App() {
       return false;
     } finally {
       setIsSyncingCloud(false);
+      isSendingToCloudRef.current = false;
+      const pending = pendingSendToCloudRef.current;
+      if (pending) {
+        pendingSendToCloudRef.current = null;
+        setTimeout(() => {
+          sendDadosToCloud(pending.userId);
+        }, 300);
+      }
     }
   };
 
@@ -1759,10 +2082,10 @@ export default function App() {
         absorverTombstonesRemotos(data.configuracoes.deleted_log_ids, activeUserId);
       }
 
-      // Mapear logs do banco para formato local com mapeamento correto de colunas snake_case (filtrando tombstones!)
+      // Mapear logs do banco para formato local com mapeamento correto de colunas snake_case (filtrando tombstones e chaves undefined!)
       let mappedLogs: LogSessao[] = mergeHistoricoLogs(
         [],
-        (dbLogs || []).map(p => ({
+        (dbLogs || []).map(p => cleanUndefinedKeys({
           id: p.id,
           data: p.data,
           materiaId: p.materia_id,
@@ -1784,9 +2107,10 @@ export default function App() {
         deletedLogIdsRef.current
       );
 
-      // ACH-33: Superação do limite de 1.000 logs do PostgREST mesclando mappedLogs com o snapshot integral data.historico
+      // ACH-33 & AUD-N05: Superação do limite de 1.000 logs preservando integralmente metadados (progresso, páginas, QC, SuperFlash, tópico)
       if (data?.historico && Array.isArray(data.historico) && data.historico.length > 0) {
-        const snapshotLogs: LogSessao[] = (data.historico as any[]).map(p => ({
+        const snapshotLogs: LogSessao[] = (data.historico as any[]).map(p => cleanUndefinedKeys({
+          ...p,
           id: p.id || `${activeUserId}_log_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
           data: p.data || new Date().toISOString(),
           materiaId: p.materiaId || p.materia_id || '',
@@ -1892,9 +2216,10 @@ export default function App() {
           }
 
           if (data.revisoes && Array.isArray(data.revisoes)) {
-            revisoesRef.current = data.revisoes;
-            setRevisoes(data.revisoes);
-            salvarRevisoes(data.revisoes);
+            const mergedRevisoes = mesclarRevisoes(data.revisoes, revisoesRef.current || []);
+            revisoesRef.current = mergedRevisoes;
+            setRevisoes(mergedRevisoes);
+            salvarRevisoes(mergedRevisoes);
           }
 
           const remoteRedacoes = (data.redacoes && Array.isArray(data.redacoes) && data.redacoes.length > 0)
@@ -1972,6 +2297,12 @@ export default function App() {
             setSimulados(mergedSimulados);
             salvarSimulados(mergedSimulados);
           }
+          if (data.revisoes && Array.isArray(data.revisoes)) {
+            const mergedRevisoes = mesclarRevisoes(data.revisoes, revisoesRef.current || []);
+            revisoesRef.current = mergedRevisoes;
+            setRevisoes(mergedRevisoes);
+            salvarRevisoes(mergedRevisoes);
+          }
           const remoteRedacoes = (data.redacoes && Array.isArray(data.redacoes) && data.redacoes.length > 0)
             ? data.redacoes
             : (data.configuracoes?.redacoes_backup && Array.isArray(data.configuracoes.redacoes_backup) ? data.configuracoes.redacoes_backup : (data.redacoes || []));
@@ -2018,6 +2349,12 @@ export default function App() {
             simuladosRef.current = mergedSimulados;
             setSimulados(mergedSimulados);
             salvarSimulados(mergedSimulados);
+          }
+          if (data.revisoes && Array.isArray(data.revisoes)) {
+            const mergedRevisoes = mesclarRevisoes(data.revisoes, revisoesRef.current || []);
+            revisoesRef.current = mergedRevisoes;
+            setRevisoes(mergedRevisoes);
+            salvarRevisoes(mergedRevisoes);
           }
           const remoteRedacoes = (data.redacoes && Array.isArray(data.redacoes) && data.redacoes.length > 0)
             ? data.redacoes
@@ -2114,6 +2451,14 @@ export default function App() {
       return false;
     } finally {
       setIsSyncingCloud(false);
+      isSendingToCloudRef.current = false;
+      const pending = pendingSendToCloudRef.current;
+      if (pending) {
+        pendingSendToCloudRef.current = null;
+        setTimeout(() => {
+          sendDadosToCloud(pending.userId);
+        }, 300);
+      }
     }
   };
 
@@ -2230,6 +2575,19 @@ export default function App() {
   const [guiaAberto, setGuiaAberto] = useState<boolean>(initialAbaInfo.guiaAberto);
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [mobileMoreDrawerOpen, setMobileMoreDrawerOpen] = useState<boolean>(false);
+
+  // Fechar menus/drawers mobile com tecla Escape (Acessibilidade WCAG)
+  useEffect(() => {
+    if (!mobileMenuOpen && !mobileMoreDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileMenuOpen(false);
+        setMobileMoreDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen, mobileMoreDrawerOpen]);
 
   // Navegar para uma aba atualizando a URL no histórico do navegador
   const navegarParaAba = (
@@ -2438,19 +2796,20 @@ export default function App() {
       id: `log_${now}_${idx}_${Math.random().toString(36).substring(2, 7)}`
     }));
 
-    // 1. Atualizar histórico atomicamente
-    setHistorico(prev => {
-      const atualizado = [...novosLogs, ...prev];
-      historicoRef.current = atualizado;
-      salvarHistorico(atualizado);
-      return atualizado;
-    });
+    // 1. Atualizar histórico atomicamente e sincronizar ref ANTES do push SSE (AUD-N26)
+    const historicoAtualizado = [...novosLogs, ...(historicoRef.current || [])];
+    historicoRef.current = historicoAtualizado;
+    salvarHistorico(historicoAtualizado);
+    setHistorico(historicoAtualizado);
 
-    // 2. Atualizar matérias e aulas atomicamente
-    setMaterias(prevMaterias => {
-      const novasMaterias = prevMaterias.map(m => {
+    // 2. Atualizar matérias e aulas atomicamente (sincronizado antes do cálculo de revisões em ciclo_disciplina)
+    const materiasBase = materiasRef.current || materias;
+    const novasMateriasCalculadas = materiasBase.map(m => {
         // Verificar se algum item afeta esta matéria (ACH-F12-01: suporta IDs canônicos, aliases e siglas)
-        const itensMateria = batchItems.filter(b => casarMateriaLog(m, b.log.materiaId));
+        // Tríade de Isolamento: Apenas sessões locais formais do TCU afetam os contadores de aula do edital
+        const itensMateria = batchItems
+          .filter(b => isLogTcuLocal(b.log))
+          .filter(b => casarMateriaLog(m, b.log.materiaId));
         if (itensMateria.length === 0) return m;
 
         return {
@@ -2480,15 +2839,15 @@ export default function App() {
                 ? topicosBaseRaw.map((t: any) => {
                     const prevT = mapTopicosAntigos.get(t.id);
                     const deltaTopico = log.topicosQuestoes?.[t.id];
-                    const baseAc = prevT?.questoesAcertadas ?? t.questoesAcertadas ?? 0;
-                    const baseErr = prevT?.questoesErradas ?? t.questoesErradas ?? 0;
+                    const baseAc = prevT !== undefined ? (Number(prevT.questoesAcertadas) || 0) : (Number(t.questoesAcertadas) || 0);
+                    const baseErr = prevT !== undefined ? (Number(prevT.questoesErradas) || 0) : (Number(t.questoesErradas) || 0);
                     const addAc = Math.max(0, Number(deltaTopico?.acertos) || 0);
                     const addErr = Math.max(0, Number(deltaTopico?.erros) || 0);
                     const nextAc = baseAc + addAc;
                     const nextErr = baseErr + addErr;
                     const nextRes = nextAc + nextErr;
                     // Se o usuário resolveu questões neste tópico na sessão, ou se já estava marcado no updateExplicit
-                    const foiConcluido = Boolean(t.concluido);
+                    const foiConcluido = Boolean(t.concluido) || (addAc + addErr) > 0 || updateExplicit?.status === StatusAula.Concluido;
                     return {
                       ...t,
                       concluido: foiConcluido,
@@ -2499,71 +2858,7 @@ export default function App() {
                   })
                 : undefined;
 
-              // Regra Estrita de Tópicos (Requisito 2 / ACH-F8-01):
-              // Se a aula possui tópicos cadastrados e ainda há tópicos não concluídos, impede conclusão automática por questões
-              const temTopicosNaoConcluidos = Boolean(
-                topicosBase &&
-                topicosBase.length > 0 &&
-                topicosBase.some(t => !t.concluido)
-              );
-              const todosTopicosConcluidos = Boolean(
-                topicosBase &&
-                topicosBase.length > 0 &&
-                topicosBase.every(t => t.concluido)
-              );
-              // Se o usuário marcou apenas parte dos tópicos (algum concluído/com questões e algum pendente), impede conclusão total mesmo se status vier Concluído
-              const temTopicosParciaisPendentes = Boolean(
-                topicosBase &&
-                topicosBase.length > 0 &&
-                topicosBase.some(t => t.concluido || (t.questoesResolvidas || 0) > 0) &&
-                topicosBase.some(t => !t.concluido)
-              );
-
-              // Determinar status
-              let novoStatus = aulaAcumulada.status;
-              if (todosTopicosConcluidos) {
-                novoStatus = StatusAula.Concluido;
-              } else if (temTopicosParciaisPendentes) {
-                novoStatus = log.tipo === 'Vídeo'
-                  ? StatusAula.AssistindoVideo
-                  : (log.tipo === 'Revisão' || log.tipo === 'Flashcards' ? StatusAula.Revisando : StatusAula.LendoPDF);
-              } else if (updateExplicit?.status) {
-                novoStatus = updateExplicit.status;
-              } else if (log.progressoPercentual !== undefined && log.progressoPercentual >= 100 && !temTopicosNaoConcluidos) {
-                novoStatus = StatusAula.Concluido;
-              } else if (aulaAcumulada.status === StatusAula.Concluido) {
-                // NOTA DE AUDITORIA (ACH-07): Aulas já concluídas mantêm o status Concluído mesmo em sessões de revisão ou novas questões
-                novoStatus = StatusAula.Concluido;
-              } else if (log.tipo === 'Teoria (PDF)') {
-                novoStatus = StatusAula.LendoPDF;
-              } else if (log.tipo === 'Vídeo') {
-                novoStatus = StatusAula.AssistindoVideo;
-              } else if (log.tipo === 'Revisão' || log.tipo === 'Flashcards') {
-                novoStatus = StatusAula.Revisando;
-              } else if (log.tipo === 'Questões' && novasQuestResolv >= 10 && !temTopicosNaoConcluidos) {
-                // NOTA DE AUDITORIA (ACH-20 & ACH-F8-01): Exigir aproveitamento mínimo de 70% e que não restem tópicos pendentes para conclusão automática por questões
-                const taxa = novasQuestResolv > 0 ? (novasQuestAcertadas / novasQuestResolv) : 0;
-                if (taxa >= 0.70) {
-                  novoStatus = StatusAula.Concluido;
-                } else {
-                  novoStatus = StatusAula.LendoPDF;
-                }
-              } else if (novoStatus === StatusAula.NaoIniciado) {
-                novoStatus = StatusAula.LendoPDF;
-              }
-
-              if (
-                !updateExplicit?.status &&
-                !temTopicosNaoConcluidos &&
-                !temTopicosParciaisPendentes &&
-                log.questoesResolvidas > 0 &&
-                novasQuestResolv >= 15 &&
-                (novasQuestAcertadas / novasQuestResolv) >= 0.7
-              ) {
-                novoStatus = StatusAula.Concluido;
-              }
-
-              // Páginas e progresso
+              // Páginas e progresso explícito (avaliados antes para proteger contra auto-conclusão em progresso parcial — AUD-04)
               const paginasLidas = updateExplicit?.paginasLidas !== undefined
                 ? updateExplicit.paginasLidas
                 : (log.paginaParou !== undefined ? log.paginaParou : aulaAcumulada.paginasLidas);
@@ -2571,6 +2866,34 @@ export default function App() {
               const paginasTotais = updateExplicit?.paginasTotais !== undefined
                 ? updateExplicit.paginasTotais
                 : (log.paginasTotais !== undefined ? log.paginasTotais : aulaAcumulada.paginasTotais);
+
+              const progressoExplicito = updateExplicit?.progressoPercentual !== undefined
+                ? updateExplicit.progressoPercentual
+                : (log.progressoPercentual !== undefined
+                    ? log.progressoPercentual
+                    : (aulaAcumulada.progressoPercentual !== undefined &&
+                       aulaAcumulada.progressoPercentual > 0 &&
+                       aulaAcumulada.progressoPercentual < 100
+                        ? aulaAcumulada.progressoPercentual
+                        : undefined));
+
+              // Regra Estrita de Tópicos (Requisito 2 / ACH-F8-01) + Progresso Parcial Explícito (AUD-04)
+              const {
+                novoStatus,
+                temTopicosNaoConcluidos,
+                temTopicosParciaisPendentes
+              } = determinarStatusAulaReconciliada({
+                statusAtual: aulaAcumulada.status,
+                tipoLog: log.tipo,
+                questoesLog: log.questoesResolvidas,
+                novasQuestResolv,
+                novasQuestAcertadas,
+                topicosBase,
+                updateExplicitStatus: updateExplicit?.status,
+                progressoExplicito,
+                paginasLidas,
+                paginasTotais
+              });
 
               let progressoPercentual = updateExplicit?.progressoPercentual !== undefined
                 ? updateExplicit.progressoPercentual
@@ -2610,10 +2933,9 @@ export default function App() {
         };
       });
 
-      materiasRef.current = novasMaterias;
-      salvarMaterias(novasMaterias);
-      return novasMaterias;
-    });
+      materiasRef.current = novasMateriasCalculadas;
+      salvarMaterias(novasMateriasCalculadas);
+      setMaterias(novasMateriasCalculadas);
 
     // 3. Automatização de Revisões Espaçadas de 24h para sessões de estudo produtivo (ACH-F7-01: inclui Questões/Teoria/Vídeo/Flashcards e ancora D+1 na data da sessão)
     const novasRevisoesAuto: RevisaoEspacada[] = [];
@@ -2690,7 +3012,7 @@ export default function App() {
         const mat = listaMateriasAtual.find(m => casarMateriaLog(m, log.materiaId));
         if (mat) {
           const totalAulas = mat.aulas.length;
-          const concluidas = mat.aulas.filter(a => a.status === StatusAula.Concluido).length;
+          const concluidas = mat.aulas.filter(isAulaConcluidaEfetiva).length;
           if (totalAulas > 0 && concluidas === totalAulas) {
             const jaExisteCicloCard = revisoesExistentes.find(
               r => !r.concluida && casarMateriaLog(mat, r.materiaId) && r.etapa === 99
@@ -2715,30 +3037,28 @@ export default function App() {
     }
 
     if (novasRevisoesAuto.length > 0 || revisoesAtualizarDataMap.size > 0) {
-      setRevisoes(prev => {
-        let atualizadas = prev.map(r => {
-          const novaDataAlvo = revisoesAtualizarDataMap.get(r.id);
-          if (novaDataAlvo) {
-            return {
-              ...r,
-              dataRevisaoAlvo: novaDataAlvo,
-              historico: [
-                ...r.historico,
-                { data: new Date().toISOString(), status: 'agendada' as const }
-              ]
-            };
-          }
-          return r;
-        });
-
-        if (novasRevisoesAuto.length > 0) {
-          atualizadas = [...atualizadas, ...novasRevisoesAuto];
+      let revisoesAtualizadas = (revisoesRef.current || revisoes).map(r => {
+        const novaDataAlvo = revisoesAtualizarDataMap.get(r.id);
+        if (novaDataAlvo) {
+          return {
+            ...r,
+            dataRevisaoAlvo: novaDataAlvo,
+            historico: [
+              ...r.historico,
+              { data: new Date().toISOString(), status: 'agendada' as const }
+            ]
+          };
         }
-
-        revisoesRef.current = atualizadas;
-        salvarRevisoes(atualizadas);
-        return atualizadas;
+        return r;
       });
+
+      if (novasRevisoesAuto.length > 0) {
+        revisoesAtualizadas = [...revisoesAtualizadas, ...novasRevisoesAuto];
+      }
+
+      revisoesRef.current = revisoesAtualizadas;
+      salvarRevisoes(revisoesAtualizadas);
+      setRevisoes(revisoesAtualizadas);
     }
 
     localStorage.setItem('superestrategico_last_sync_time_raw', Date.now().toString());
@@ -2875,23 +3195,20 @@ export default function App() {
     if (uid) syncedLogIds.current.delete(`${uid}_${cleanTargetId}`);
     persistSyncedLogIds(syncedLogIds.current);
 
-    let historicoPosEdicao: LogSessao[] = historicoRef.current;
-    setHistorico(prev => {
-      const idx = prev.findIndex(l => l.id === logId || extractCleanLogId(l.id, uid) === cleanTargetId);
-      if (idx === -1) return prev;
-      const logAtualizado: LogSessao = {
-        ...prev[idx],
-        ...updates,
-        materiaId: resolveCanonicalMateriaId(updates.materiaId || prev[idx].materiaId) || (updates.materiaId || prev[idx].materiaId),
-        updatedAt: nowIso
-      };
-      const novoHistorico = [...prev];
-      novoHistorico[idx] = logAtualizado;
-      historicoRef.current = novoHistorico;
-      historicoPosEdicao = novoHistorico;
-      salvarHistorico(novoHistorico);
-      return novoHistorico;
-    });
+    const prevHistEdicao = historicoRef.current || [];
+    const idxEdicao = prevHistEdicao.findIndex(l => l.id === logId || extractCleanLogId(l.id, uid) === cleanTargetId);
+    if (idxEdicao === -1) return;
+    const logAtualizado: LogSessao = {
+      ...prevHistEdicao[idxEdicao],
+      ...updates,
+      materiaId: resolveCanonicalMateriaId(updates.materiaId || prevHistEdicao[idxEdicao].materiaId) || (updates.materiaId || prevHistEdicao[idxEdicao].materiaId),
+      updatedAt: nowIso
+    };
+    const historicoPosEdicao: LogSessao[] = [...prevHistEdicao];
+    historicoPosEdicao[idxEdicao] = logAtualizado;
+    historicoRef.current = historicoPosEdicao;
+    salvarHistorico(historicoPosEdicao);
+    setHistorico(historicoPosEdicao);
 
     const oldMatCanon = resolveCanonicalMateriaId(logEfetivo.materiaId) || logEfetivo.materiaId;
     const novaMatId = resolveCanonicalMateriaId(updates.materiaId || logEfetivo.materiaId) || (updates.materiaId || logEfetivo.materiaId);
@@ -2904,40 +3221,38 @@ export default function App() {
       const novosAc = updates.questoesAcertadas !== undefined ? updates.questoesAcertadas : logEfetivo.questoesAcertadas;
       const novosErr = updates.questoesErradas !== undefined ? updates.questoesErradas : logEfetivo.questoesErradas;
 
-      setMaterias(prevMaterias => {
-        const novasMaterias = prevMaterias.map(m => {
-          const mCanon = resolveCanonicalMateriaId(m.id) || m.id;
-          if (mCanon !== oldMatCanon && mCanon !== novaMatId) return m;
-          return {
-            ...m,
-            aulas: m.aulas.map(a => {
-              // Deduz valores antigos da aula original e reavalia status (ACH-F7-04)
-              if (mCanon === oldMatCanon && (a.id === logEfetivo.aulaId || a.id.toUpperCase() === logEfetivo.aulaId?.toUpperCase())) {
-                const hRest = Number(Math.max(0, (a.horasEstudadas || 0) - (logEfetivo.duracaoMinutos / 60)).toFixed(4));
-                const qRest = Math.max(0, (a.questoesResolvidas || 0) - logEfetivo.questoesResolvidas);
-                const acRest = Math.max(0, (a.questoesAcertadas || 0) - logEfetivo.questoesAcertadas);
-                const errRest = Math.max(0, (a.questoesErradas || 0) - logEfetivo.questoesErradas);
-                return reavaliarAulaPosMutacaoHistorico(a, hRest, qRest, acRest, errRest, historicoPosEdicao, mCanon);
-              }
-              // Adiciona valores novos à aula de destino
-              if (mCanon === novaMatId && (a.id === novaAulaId || a.id.toUpperCase() === novaAulaId?.toUpperCase())) {
-                return {
-                  ...a,
-                  horasEstudadas: Number(((a.horasEstudadas || 0) + (novosMin / 60)).toFixed(4)),
-                  questoesResolvidas: (a.questoesResolvidas || 0) + novasQ,
-                  questoesAcertadas: (a.questoesAcertadas || 0) + novosAc,
-                  questoesErradas: (a.questoesErradas || 0) + novosErr,
-                  status: a.status === StatusAula.NaoIniciado ? StatusAula.LendoPDF : a.status
-                };
-              }
-              return a;
-            })
-          };
-        });
-        materiasRef.current = novasMaterias;
-        salvarMaterias(novasMaterias);
-        return novasMaterias;
+      const novasMaterias = (materiasRef.current || materias).map(m => {
+        const mCanon = resolveCanonicalMateriaId(m.id) || m.id;
+        if (mCanon !== oldMatCanon && mCanon !== novaMatId) return m;
+        return {
+          ...m,
+          aulas: m.aulas.map(a => {
+            // Deduz valores antigos da aula original e reavalia status (ACH-F7-04)
+            if (mCanon === oldMatCanon && (a.id === logEfetivo.aulaId || a.id.toUpperCase() === logEfetivo.aulaId?.toUpperCase())) {
+              const hRest = Number(Math.max(0, (a.horasEstudadas || 0) - (logEfetivo.duracaoMinutos / 60)).toFixed(4));
+              const qRest = Math.max(0, (a.questoesResolvidas || 0) - logEfetivo.questoesResolvidas);
+              const acRest = Math.max(0, (a.questoesAcertadas || 0) - logEfetivo.questoesAcertadas);
+              const errRest = Math.max(0, (a.questoesErradas || 0) - logEfetivo.questoesErradas);
+              return reavaliarAulaPosMutacaoHistorico(a, hRest, qRest, acRest, errRest, historicoPosEdicao, mCanon);
+            }
+            // Adiciona valores novos à aula de destino
+            if (mCanon === novaMatId && (a.id === novaAulaId || a.id.toUpperCase() === novaAulaId?.toUpperCase())) {
+              return {
+                ...a,
+                horasEstudadas: Number(((a.horasEstudadas || 0) + (novosMin / 60)).toFixed(4)),
+                questoesResolvidas: (a.questoesResolvidas || 0) + novasQ,
+                questoesAcertadas: (a.questoesAcertadas || 0) + novosAc,
+                questoesErradas: (a.questoesErradas || 0) + novosErr,
+                status: a.status === StatusAula.NaoIniciado ? StatusAula.LendoPDF : a.status
+              };
+            }
+            return a;
+          })
+        };
       });
+      materiasRef.current = novasMaterias;
+      salvarMaterias(novasMaterias);
+      setMaterias(novasMaterias);
     } else {
       const deltaMin = (updates.duracaoMinutos !== undefined ? updates.duracaoMinutos : logEfetivo.duracaoMinutos) - logEfetivo.duracaoMinutos;
       const deltaQ = (updates.questoesResolvidas !== undefined ? updates.questoesResolvidas : logEfetivo.questoesResolvidas) - logEfetivo.questoesResolvidas;
@@ -2945,26 +3260,24 @@ export default function App() {
       const deltaErr = (updates.questoesErradas !== undefined ? updates.questoesErradas : logEfetivo.questoesErradas) - logEfetivo.questoesErradas;
 
       if (deltaMin !== 0 || deltaQ !== 0 || deltaAc !== 0 || deltaErr !== 0) {
-        setMaterias(prevMaterias => {
-          const novasMaterias = prevMaterias.map(m => {
-            const mCanon = resolveCanonicalMateriaId(m.id) || m.id;
-            if (mCanon !== oldMatCanon) return m;
-            return {
-              ...m,
-              aulas: m.aulas.map(a => {
-                if (a.id !== logEfetivo.aulaId && a.id.toUpperCase() !== logEfetivo.aulaId?.toUpperCase()) return a;
-                const novasHoras = Number(Math.max(0, (a.horasEstudadas || 0) + (deltaMin / 60)).toFixed(4));
-                const novasQ = Math.max(0, (a.questoesResolvidas || 0) + deltaQ);
-                const novasAc = Math.max(0, (a.questoesAcertadas || 0) + deltaAc);
-                const novasErr = Math.max(0, (a.questoesErradas || 0) + deltaErr);
-                return reavaliarAulaPosMutacaoHistorico(a, novasHoras, novasQ, novasAc, novasErr, historicoPosEdicao, mCanon);
-              })
-            };
-          });
-          materiasRef.current = novasMaterias;
-          salvarMaterias(novasMaterias);
-          return novasMaterias;
+        const novasMaterias = (materiasRef.current || materias).map(m => {
+          const mCanon = resolveCanonicalMateriaId(m.id) || m.id;
+          if (mCanon !== oldMatCanon) return m;
+          return {
+            ...m,
+            aulas: m.aulas.map(a => {
+              if (a.id !== logEfetivo.aulaId && a.id.toUpperCase() !== logEfetivo.aulaId?.toUpperCase()) return a;
+              const novasHoras = Number(Math.max(0, (a.horasEstudadas || 0) + (deltaMin / 60)).toFixed(4));
+              const novasQ = Math.max(0, (a.questoesResolvidas || 0) + deltaQ);
+              const novasAc = Math.max(0, (a.questoesAcertadas || 0) + deltaAc);
+              const novasErr = Math.max(0, (a.questoesErradas || 0) + deltaErr);
+              return reavaliarAulaPosMutacaoHistorico(a, novasHoras, novasQ, novasAc, novasErr, historicoPosEdicao, mCanon);
+            })
+          };
         });
+        materiasRef.current = novasMaterias;
+        salvarMaterias(novasMaterias);
+        setMaterias(novasMaterias);
       }
     }
 
@@ -3005,14 +3318,11 @@ export default function App() {
 
     if (logRemovido) {
       const targetMatCanon = resolveCanonicalMateriaId(logRemovido.materiaId) || logRemovido.materiaId;
-      // Reconcilia de forma determinística todas as aulas da matéria do log removido com o histórico remanescente,
-      // zerando contadores órfãos caso a aula ou a matéria (ex.: CPC) fique sem sessões!
-      setMaterias(prevMaterias => {
-        const novasMaterias = reconciliarAulasComHistoricoAtivo(prevMaterias, novoHistorico, [targetMatCanon]);
-        materiasRef.current = novasMaterias;
-        salvarMaterias(novasMaterias);
-        return novasMaterias;
-      });
+      // Reconcilia de forma determinística e síncrona antes do pushLiveSyncState (AUD-N26)
+      const novasMaterias = reconciliarAulasComHistoricoAtivo(materiasRef.current || materias, novoHistorico, [targetMatCanon]);
+      materiasRef.current = novasMaterias;
+      salvarMaterias(novasMaterias);
+      setMaterias(novasMaterias);
     }
 
     localStorage.setItem('superestrategico_last_sync_time_raw', Date.now().toString());
@@ -3058,13 +3368,11 @@ export default function App() {
     setHistorico(novoHistorico);
     salvarHistorico(novoHistorico);
 
-    // Zera todos os contadores e tópicos de todas as aulas desta disciplina
-    setMaterias(prevMaterias => {
-      const novasMaterias = reconciliarAulasComHistoricoAtivo(prevMaterias, novoHistorico, [canonMatId]);
-      materiasRef.current = novasMaterias;
-      salvarMaterias(novasMaterias);
-      return novasMaterias;
-    });
+    // Zera todos os contadores e tópicos de todas as aulas desta disciplina sincronamente (AUD-N26)
+    const novasMateriasPurge = reconciliarAulasComHistoricoAtivo(materiasRef.current || materias, novoHistorico, [canonMatId]);
+    materiasRef.current = novasMateriasPurge;
+    salvarMaterias(novasMateriasPurge);
+    setMaterias(novasMateriasPurge);
 
     // Purga física também por materia_id na tabela historico_logs do Supabase
     if (isSupabaseConfigured && uid) {
@@ -3629,7 +3937,7 @@ export default function App() {
     }
 
     if (backup.configuracoes) {
-      aplicarConfiguracoesLocais(backup.configuracoes);
+      aplicarConfiguracoesLocais(backup.configuracoes, 'full', undefined, true);
     }
 
     if (backup.redacoes && Array.isArray(backup.redacoes) && backup.redacoes.length > 0) {
@@ -3690,7 +3998,7 @@ export default function App() {
             <span className="break-words leading-tight text-xs sm:text-sm">{syncError.friendly}</span>
           </div>
           <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto flex-wrap">
-            {(!userSession || syncError.friendly.toLowerCase().includes('login') || syncError.friendly.toLowerCase().includes('sessão')) && (
+            {(!userSession || syncError.friendly.toLowerCase().includes('login') || syncError.friendly.toLowerCase().includes('sessão') || syncError.friendly.toLowerCase().includes('autenticação') || syncError.friendly.toLowerCase().includes('permissão')) && (
               <button
                 type="button"
                 onClick={() => {
@@ -3921,16 +4229,17 @@ export default function App() {
                     type="button"
                     onClick={handleForcarSincronismoCloud}
                     disabled={isSyncingCloud}
-                    className="p-2 bg-[#1E293B] border border-[#2D3748] rounded text-[#94A3B8] active:scale-95 transition-all"
+                    className="min-w-[44px] min-h-[44px] p-2 flex items-center justify-center bg-[#1E293B] border border-[#2D3748] rounded text-[#94A3B8] active:scale-95 transition-all"
+                    aria-label={isSyncingCloud ? "Sincronizando com a nuvem" : "Sincronizar com a nuvem"}
                     title={isSyncingCloud ? "Sincronizando..." : "Sincronizar"}
                   >
-                    <RefreshCw size={14} className={isSyncingCloud ? "animate-spin text-[#C5A059]" : "text-[#C5A059]"} />
+                    <RefreshCw size={15} className={isSyncingCloud ? "animate-spin text-[#C5A059]" : "text-[#C5A059]"} />
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setShowAuthModal(true)}
-                    className="px-2 py-1.5 bg-[#C5A059]/10 border border-[#C5A059]/40 text-[#C5A059] rounded text-[10px] font-mono font-bold active:scale-95"
+                    className="min-h-[44px] px-3 py-1.5 bg-[#C5A059]/10 border border-[#C5A059]/40 text-[#C5A059] rounded text-[11px] font-mono font-bold active:scale-95 flex items-center"
                   >
                     Entrar
                   </button>
@@ -3940,7 +4249,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
-                className="p-2 bg-[#1E293B] hover:bg-[#2D3748] text-[#E2E8F0] border border-[#2D3748] rounded active:scale-95 transition-all cursor-pointer"
+                className="min-w-[44px] min-h-[44px] p-2 flex items-center justify-center bg-[#1E293B] hover:bg-[#2D3748] text-[#E2E8F0] border border-[#2D3748] rounded active:scale-95 transition-all cursor-pointer"
                 aria-label="Abrir menu de opções"
                 title="Menu"
               >
@@ -3956,7 +4265,7 @@ export default function App() {
       {/* DRAWER LATERAL MOBILE (SLIDE-OVER MENU) */}
       <AnimatePresence>
         {mobileMenuOpen && (
-          <div className="fixed inset-0 z-50 md:hidden flex justify-end" id="mobile-slide-drawer-root">
+          <div className="fixed inset-0 z-50 md:hidden flex justify-end" id="mobile-slide-drawer-root" role="dialog" aria-modal="true" aria-label="Menu de opções">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -3989,7 +4298,9 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setMobileMenuOpen(false)}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-white bg-[#1E293B] cursor-pointer"
+                    className="min-w-[44px] min-h-[44px] p-2 flex items-center justify-center rounded-lg text-slate-300 hover:text-white bg-[#1E293B] cursor-pointer"
+                    aria-label="Fechar menu de opções"
+                    title="Fechar menu"
                   >
                     <X size={18} />
                   </button>
@@ -4080,13 +4391,14 @@ export default function App() {
       </AnimatePresence>
 
       {/* PAINEL DE NAVEGAÇÃO DE PÁGINAS (TABS) - VISÍVEL APENAS EM DESKTOP/TABLET (EM MOBILE USAMOS A BARRA INFERIOR EXCLUSIVA) */}
-      <nav className="hidden md:block bg-[#0C0E12] border-b border-[#1E293B] sticky top-0 z-40 w-full" id="superestrategico-navigation-rail">
-        <div className="w-full px-2 sm:px-4 lg:px-6">
-          <div className="flex flex-nowrap items-center lg:justify-between gap-1 sm:gap-1.5 py-1.5 w-full overflow-x-auto no-scrollbar scroll-smooth touch-pan-x" id="nav-group-scroll">
+      <nav className="hidden md:block bg-[#0C0E12] border-b border-[#1E293B] sticky top-0 z-40 w-full" id="superestrategico-navigation-rail" aria-label="Navegação principal">
+        <div className="w-full px-2 lg:px-4">
+          <div className="flex flex-nowrap items-center justify-between gap-1 py-1.5 w-full overflow-x-auto no-scrollbar scroll-smooth touch-pan-x" id="nav-group-scroll">
             
             <button
               onClick={() => setAbaAtiva('painel')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'painel' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'painel' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'painel' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Painel Geral"
             >
               Painel Geral
@@ -4094,7 +4406,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('ciclo')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'ciclo' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'ciclo' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'ciclo' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Ciclo de Estudo"
             >
               Ciclo de Estudo
@@ -4102,7 +4415,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('planejamento')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'planejamento' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'planejamento' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'planejamento' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Cronograma"
             >
               Cronograma
@@ -4113,7 +4427,8 @@ export default function App() {
                 setMateriaEditalAtivaId(undefined);
                 setAbaAtiva('edital');
               }}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'edital' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'edital' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'edital' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Material"
             >
               Material
@@ -4121,7 +4436,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('estatisticas')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'estatisticas' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A] shadow-sm' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'estatisticas' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'estatisticas' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A] shadow-sm' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Estatísticas"
             >
               Estatísticas
@@ -4129,7 +4445,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('jurisprudencia')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'jurisprudencia' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A] shadow-sm' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'jurisprudencia' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'jurisprudencia' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A] shadow-sm' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Jurisprudência TCU"
             >
               Jurisprudência TCU
@@ -4137,7 +4454,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('revisoes')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'revisoes' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'revisoes' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'revisoes' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Revisões Espaçadas"
             >
               Revisões Espaçadas
@@ -4145,7 +4463,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('simulados')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'simulados' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'simulados' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'simulados' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Simulado"
             >
               Simulado
@@ -4153,7 +4472,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('coach')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'coach' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'coach' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'coach' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="IA Tutor Coach"
             >
               IA Tutor Coach
@@ -4161,7 +4481,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('analise-edital')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'analise-edital' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'analise-edital' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'analise-edital' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Análise Edital IA"
             >
               Análise Edital IA
@@ -4169,7 +4490,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('redacao')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'redacao' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'redacao' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'redacao' ? 'border-[#C5A059] text-[#C5A059] bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Redação IA"
             >
               Redação IA
@@ -4177,7 +4499,8 @@ export default function App() {
 
             <button
               onClick={() => setAbaAtiva('dados')}
-              className={`flex-auto px-2 sm:px-2.5 py-2 rounded text-[11px] xl:text-xs font-bold tracking-wider uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'dados' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#64748B] hover:text-[#C5A059]'}`}
+              aria-current={abaAtiva === 'dados' ? 'page' : undefined}
+              className={`flex-auto px-1.5 xl:px-2 py-2 rounded text-[10px] xl:text-[11px] font-bold tracking-normal xl:tracking-wide uppercase whitespace-nowrap text-center transition-all border-b-2 cursor-pointer active:scale-95 touch-manipulation min-h-[38px] lg:min-h-0 flex items-center justify-center ${abaAtiva === 'dados' ? 'border-[#C5A059] text-white bg-[#0F172A]' : 'border-transparent text-[#94A3B8] hover:text-[#C5A059]'}`}
               title="Dados & Backup"
             >
               Dados & Backup
@@ -4271,6 +4594,7 @@ export default function App() {
                 materias={materias} 
                 historico={historico} 
                 simulados={simulados}
+                redacoes={redacoesHistorico}
                 onSelectMateria={handleNavegarParaMateriaEdital}
                 inicialMostrarHistorico={historicoCompletoAberto}
                 onToggleHistorico={(aberto) => navegarParaAba('painel', aberto, false)}
@@ -4288,6 +4612,8 @@ export default function App() {
                 materias={materias}
                 ciclo={ciclo}
                 historico={historico}
+                simulados={simulados}
+                redacoes={redacoesHistorico}
                 onSalvarCiclo={handleSalvarCiclo}
                 onAdicionarLog={handleAdicionarLogSessao}
                 onAtualizarAula={handleAtualizarAula}
@@ -4364,6 +4690,7 @@ export default function App() {
                 historico={historico}
                 ciclo={ciclo}
                 revisoes={revisoes}
+                redacoes={redacoesHistorico}
                 planejamentoSemanal={(() => {
                   try {
                     const raw = localStorage.getItem('superestrategico_planejamento_semanal');
@@ -4440,6 +4767,32 @@ export default function App() {
 
       {/* Toast de erro de sincronização */}
       {renderSyncErrorToast()}
+
+      {/* Toast discreto de questão QConcursos recebida via SSE */}
+      {qcToast && (
+        <div
+          className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] md:bottom-6 left-4 sm:left-6 z-[9998] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl shadow-2xl border border-[#38BDF8]/30 bg-[#0F172A]/95 backdrop-blur-md text-xs font-medium max-w-[calc(100vw-2rem)]"
+          role="status"
+          aria-live="polite"
+        >
+          <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold ${qcToast.resultado === 'ACERTO' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}`}>
+            {qcToast.resultado}
+          </span>
+          <span className="text-white font-mono font-semibold">{qcToast.questionId}</span>
+          {qcToast.materiaSigla && (
+            <span className="text-[#C5A059] font-mono text-[10px]">{qcToast.materiaSigla}</span>
+          )}
+          <span className="text-[#94A3B8]">capturada via QConcursos</span>
+          <button
+            type="button"
+            onClick={() => setQcToast(null)}
+            className="text-[#64748B] hover:text-white font-bold text-xs cursor-pointer ml-1"
+            aria-label="Fechar"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Toast de sucesso de sincronização */}
       {showSyncSuccessToast && (
@@ -4551,6 +4904,9 @@ export default function App() {
               exit={{ y: '100%' }}
               transition={{ type: 'spring', damping: 25, stiffness: 240 }}
               className="relative w-full max-h-[85dvh] bg-[#0F172A] border-t border-[#1E293B] rounded-t-2xl shadow-2xl p-4 flex flex-col overflow-y-auto safe-area-bottom z-10"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Todas as ferramentas e módulos"
             >
               <div className="w-12 h-1 bg-slate-700 rounded-full mx-auto mb-3" />
               <div className="flex items-center justify-between pb-3 border-b border-[#1E293B]">
@@ -4561,7 +4917,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setMobileMoreDrawerOpen(false)}
-                  className="min-w-[38px] min-h-[38px] p-2 flex items-center justify-center rounded-full text-slate-400 hover:text-white bg-[#1E293B] cursor-pointer touch-manipulation active:scale-95"
+                  className="min-w-[44px] min-h-[44px] p-2 flex items-center justify-center rounded-full text-slate-300 hover:text-white bg-[#1E293B] cursor-pointer touch-manipulation active:scale-95"
+                  aria-label="Fechar menu"
                   title="Fechar menu"
                 >
                   <X size={16} />

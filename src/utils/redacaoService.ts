@@ -97,18 +97,23 @@ export async function sincronizarRedacoesPendentes(): Promise<number> {
   const auth = await obterSessaoValida();
   if (!auth) return 0;
 
-  const payload = pendentes.map(item => ({
-    id: item.id,
-    user_id: auth.user.id,
-    created_at: item.dataCriacao,
-    concurso: item.concurso,
-    banca: item.banca,
-    tipo: item.tipo,
-    tema: item.tema,
-    texto: item.texto,
-    nota_global: item.notaGlobal,
-    correcao_raw: item.correcaoRaw
-  }));
+  const payload = pendentes.map(item => {
+    const p: any = {
+      id: item.id,
+      user_id: auth.user.id,
+      created_at: item.dataCriacao,
+      concurso: item.concurso,
+      banca: item.banca,
+      tipo: item.tipo,
+      tema: item.tema,
+      texto: item.texto,
+      nota_global: item.notaGlobal,
+      correcao_raw: item.correcaoRaw
+    };
+    if (item.materiaId) p.materia_id = item.materiaId;
+    if (item.tempoGastoMinutos) p.tempo_gasto_minutos = item.tempoGastoMinutos;
+    return p;
+  });
 
   try {
     let { error } = await auth.client
@@ -191,7 +196,9 @@ export async function obterHistoricoRedacoes(): Promise<RedacaoCorrigida[]> {
       tema: db.tema || '',
       texto: db.texto || '',
       notaGlobal: db.nota_global || '',
-      correcaoRaw: db.correcao_raw || ''
+      correcaoRaw: db.correcao_raw || '',
+      materiaId: db.materia_id || db.materiaId || undefined,
+      tempoGastoMinutos: db.tempo_gasto_minutos ? Number(db.tempo_gasto_minutos) : (db.tempoGastoMinutos ? Number(db.tempoGastoMinutos) : undefined)
     }));
 
     // Mesclagem inteligente
@@ -211,18 +218,23 @@ export async function obterHistoricoRedacoes(): Promise<RedacaoCorrigida[]> {
     const itensNaoSincronizados = localItems.filter((l) => !remoteIds.has(l.id));
 
     if (itensNaoSincronizados.length > 0) {
-      const inserts = itensNaoSincronizados.map((item) => ({
-        id: item.id,
-        user_id: auth.user.id,
-        created_at: item.dataCriacao,
-        concurso: item.concurso,
-        banca: item.banca,
-        tipo: item.tipo,
-        tema: item.tema,
-        texto: item.texto,
-        nota_global: item.notaGlobal,
-        correcao_raw: item.correcaoRaw
-      }));
+      const inserts = itensNaoSincronizados.map((item) => {
+        const ins: any = {
+          id: item.id,
+          user_id: auth.user.id,
+          created_at: item.dataCriacao,
+          concurso: item.concurso,
+          banca: item.banca,
+          tipo: item.tipo,
+          tema: item.tema,
+          texto: item.texto,
+          nota_global: item.notaGlobal,
+          correcao_raw: item.correcaoRaw
+        };
+        if (item.materiaId) ins.materia_id = item.materiaId;
+        if (item.tempoGastoMinutos) ins.tempo_gasto_minutos = item.tempoGastoMinutos;
+        return ins;
+      });
 
       const { error: insertError } = await auth.client
         .from('redacoes_corrigidas')
@@ -257,12 +269,17 @@ export async function adicionarRedacaoAoHistorico(
   const novoHistorico = [novaRedacao, ...localItems.filter(item => item.id !== novaRedacao.id)];
   salvarNoLocalStorage(novoHistorico);
 
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('superestrategico_redacoes_updated'));
+    window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
+  }
+
   if (isSupabaseConfigured) {
     try {
       let auth = await obterSessaoValida();
 
       if (auth) {
-        const payload = {
+        const payload: any = {
           id: novaRedacao.id,
           user_id: auth.user.id,
           created_at: novaRedacao.dataCriacao,
@@ -274,6 +291,8 @@ export async function adicionarRedacaoAoHistorico(
           nota_global: novaRedacao.notaGlobal,
           correcao_raw: novaRedacao.correcaoRaw
         };
+        if (novaRedacao.materiaId) payload.materia_id = novaRedacao.materiaId;
+        if (novaRedacao.tempoGastoMinutos) payload.tempo_gasto_minutos = novaRedacao.tempoGastoMinutos;
 
         // Envia para o Supabase via upsert para ser idempotente
         let { error } = await auth.client
@@ -323,6 +342,11 @@ export async function removerRedacaoDoHistorico(id: string): Promise<void> {
   salvarNoLocalStorage(novoHistorico);
   desinfileirarRedacoesPendentes([id]);
 
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('superestrategico_redacoes_updated'));
+    window.dispatchEvent(new CustomEvent('superestrategico_live_push', { detail: { scope: 'full', isExplicitUserAction: true } }));
+  }
+
   if (isSupabaseConfigured) {
     try {
       let auth = await obterSessaoValida();
@@ -350,5 +374,59 @@ export async function removerRedacaoDoHistorico(id: string): Promise<void> {
       console.error('Erro de conexão ao deletar redação na nuvem:', err);
     }
   }
+}
+
+/**
+ * Extrai valores numéricos tolerantes (obtida, maxima e percentual) de strings de nota geradas por IA.
+ * Suporta formatos:
+ * - Composto: "85/100", "85.5 / 100", "92,5 de 100", "18 de 20", "18/20"
+ * - Simples: "85", "85.5", "Nota: 95.0", "70 pts"
+ */
+export function obterValoresNota(notaStr?: string | null): { obtida: number; maxima: number; pct: number } {
+  if (!notaStr) return { obtida: 0, maxima: 100, pct: 0 };
+  const str = String(notaStr).trim();
+
+  // 1. Formato composto: "85/100", "85.5 / 100", "92,5 de 100", "18 de 20"
+  const matchComposto = str.match(/([0-9]+(?:[.,][0-9]+)?)\s*(?:\/|\s+de\s+)\s*([0-9]+(?:[.,][0-9]+)?)/i);
+  if (matchComposto) {
+    const obt = parseFloat(matchComposto[1].replace(',', '.'));
+    const max = parseFloat(matchComposto[2].replace(',', '.'));
+    const safeObt = isNaN(obt) ? 0 : obt;
+    const safeMax = isNaN(max) || max <= 0 ? 100 : max;
+    return {
+      obtida: safeObt,
+      maxima: safeMax,
+      pct: Math.min(100, Math.round((safeObt / safeMax) * 100))
+    };
+  }
+
+  // 2. Fallback resiliente para notas simples: "85", "85.5", "Nota: 95.0", "70 pts"
+  const matchSimples = str.match(/([0-9]+(?:[.,][0-9]+)?)/);
+  if (matchSimples) {
+    const obt = parseFloat(matchSimples[1].replace(',', '.'));
+    const safeObt = isNaN(obt) ? 0 : obt;
+    return {
+      obtida: safeObt,
+      maxima: 100,
+      pct: Math.min(100, Math.round((safeObt / 100) * 100))
+    };
+  }
+
+  return { obtida: 0, maxima: 100, pct: 0 };
+}
+
+/**
+ * Formata com resiliência a nota de redação para envio ao Coach/Diagnóstico IA.
+ * Garante que redações sem nota retornem "N/A" (e nunca "N/A/100").
+ */
+export function formatarNotaDiscursiva(r: any): string {
+  if (!r) return 'N/A';
+  const nota = r.notaGlobal || r.notaFinal || r.pontuacao;
+  if (!nota || nota === 'N/A' || String(nota).trim() === '') return 'N/A';
+  const str = String(nota).trim();
+  if (str.includes('/') || /\bde\b/i.test(str)) {
+    return str;
+  }
+  return `${str}/100`;
 }
 

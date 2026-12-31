@@ -8,6 +8,9 @@
 
 import { Materia, Aula, LogSessao, Simulado, RedacaoCorrigida } from '../types.ts';
 import { getHojeBrasiliaStr, formatarDataBrasilia, calcularDiferencaDiasBrasilia } from './dateUtils.ts';
+import { isLogTcuLocal } from './historicoMerger.ts';
+
+export { isLogTcuLocal };
 
 export interface MetricaPeriodo {
   horas: number;
@@ -158,22 +161,6 @@ export function avaliarCorteTCU(
   };
 }
 
-/**
- * Identifica se um log de estudo pertence ao fluxo principal de cronogramas/ciclos do TCU Local.
- * Exclui rigorosamente sessões de Flashcards do SuperFlash TCU e resoluções externas do QConcursos
- * para evitar inflação indevida de horas e assertividade nas métricas do Painel Principal.
- */
-export const isLogTcuLocal = (l: any): boolean => {
-  if (!l) return false;
-  if (l.tipo === 'Flashcards') return false;
-  const idStr = String(l.id || '');
-  if (idStr.startsWith('qc_') || idStr.startsWith('qconcursos_')) return false;
-  const coment = String(l.comentarios || '').toLowerCase();
-  if (coment.includes('superflash') || coment.includes('fsrs-5')) return false;
-  if (coment.includes('qconcursos')) return false;
-  if (l.origem === 'qconcursos' || l.origem === 'superflash') return false;
-  return true;
-};
 
 export function calcularMetricasConsolidadas(
   materias: Materia[] = [],
@@ -196,6 +183,7 @@ export function calcularMetricasConsolidadas(
   const aulasConcluidasIds = new Set<string>();
   const aulasConcluidas7dSet = new Set<string>();
   const primeiraDataConclusaoMap = new Map<string, string>();
+  const ultimaDataLogPorAulaMap = new Map<string, string>();
 
   const ALIAS_MATERIA_ID: Record<string, string> = {
     cex: 'controle_externo',
@@ -311,14 +299,28 @@ export function calcularMetricasConsolidadas(
     let simErros = 0;
 
     for (const sim of listaSimulados) {
-      const perfMat = sim.desempenhoPorMateria?.[m.id];
-      if (perfMat) {
-        const q = Math.max(0, perfMat.questoes || 0);
-        const a = Math.min(q, Math.max(0, (perfMat as any).questoesAcertadas !== undefined ? (perfMat as any).questoesAcertadas : (perfMat.acertos || 0)));
+      if (!sim.desempenhoPorMateria || typeof sim.desempenhoPorMateria !== 'object') continue;
+
+      const perfDireto = sim.desempenhoPorMateria[m.id];
+      if (perfDireto) {
+        const q = Math.max(0, perfDireto.questoes || 0);
+        const a = Math.min(q, Math.max(0, (perfDireto as any).questoesAcertadas !== undefined ? (perfDireto as any).questoesAcertadas : (perfDireto.acertos || 0)));
         const e = Math.max(0, q - a);
         simQuestoes += q;
         simAcertos += a;
         simErros += e;
+      }
+
+      for (const [key, perfMat] of Object.entries(sim.desempenhoPorMateria)) {
+        if (key === m.id || !perfMat) continue;
+        if (resolveMateriaId(key) === m.id || (m.sigla && key.toUpperCase() === m.sigla.toUpperCase())) {
+          const q = Math.max(0, perfMat.questoes || 0);
+          const a = Math.min(q, Math.max(0, (perfMat as any).questoesAcertadas !== undefined ? (perfMat as any).questoesAcertadas : (perfMat.acertos || 0)));
+          const e = Math.max(0, q - a);
+          simQuestoes += q;
+          simAcertos += a;
+          simErros += e;
+        }
       }
     }
 
@@ -335,9 +337,10 @@ export function calcularMetricasConsolidadas(
       ? Math.round((concluidasMat / totalAulasMat) * 100)
       : 0;
 
+    const metaPadrao = opcoes.metaPadrao ?? 90;
     const metaAcertos = m.metaAcertos !== undefined
       ? m.metaAcertos
-      : (['CEX', 'AFO', 'AUD'].includes(m.sigla) ? 95 : 90);
+      : (['CEX', 'AFO', 'AUD'].includes(m.sigla) ? 95 : metaPadrao);
 
     // ACH-F6-02: Contagem canônica de giros/ciclos da matéria: combina giros completos no histórico por aula com status de conclusão
     const girosPorLogs = totalAulasMat > 0
@@ -413,16 +416,20 @@ export function calcularMetricasConsolidadas(
       ultimos7Dias.erros += qErr;
     }
 
-    // ACH-F6-05: Rastreia a primeira data civil de conclusão de cada aula para não inflar ritmo 7d com re-estudos de giros posteriores
-    const chaveAula = `${log.materiaId || ''}::${log.aulaId || ''}`;
-    if (
-      dataLogBrasilia &&
-      ((log.progressoPercentual !== undefined && log.progressoPercentual >= 100) ||
-        (log.aulaId && aulasConcluidasIds.has(chaveAula)))
-    ) {
-      const prevData = primeiraDataConclusaoMap.get(chaveAula);
-      if (!prevData || dataLogBrasilia < prevData) {
-        primeiraDataConclusaoMap.set(chaveAula, dataLogBrasilia);
+    // ACH-F6-05 & AUD-N24: Rastreia a primeira data civil de conclusão real (log >= 100% ou dataConclusao da aula) sem sobrescrever com logs parciais anteriores
+    const matCanonLog = resolveMateriaId(log.materiaId);
+    const chaveAula = `${matCanonLog}::${log.aulaId || ''}`;
+    if (dataLogBrasilia && log.aulaId) {
+      if (log.progressoPercentual !== undefined && log.progressoPercentual >= 100) {
+        const prevData = primeiraDataConclusaoMap.get(chaveAula);
+        if (!prevData || dataLogBrasilia < prevData) {
+          primeiraDataConclusaoMap.set(chaveAula, dataLogBrasilia);
+        }
+      } else if (aulasConcluidasIds.has(chaveAula)) {
+        const prevUlt = ultimaDataLogPorAulaMap.get(chaveAula);
+        if (!prevUlt || dataLogBrasilia > prevUlt) {
+          ultimaDataLogPorAulaMap.set(chaveAula, dataLogBrasilia);
+        }
       }
     }
 
@@ -432,6 +439,16 @@ export function calcularMetricasConsolidadas(
       ultimos30Dias.questoes += qResolv;
       ultimos30Dias.acertos += qAcert;
       ultimos30Dias.erros += qErr;
+    }
+  });
+
+  // Fallback para aulas marcadas manualmente como Concluído sem dataConclusao e sem log >= 100%
+  aulasConcluidasIds.forEach(chaveAula => {
+    if (!primeiraDataConclusaoMap.has(chaveAula)) {
+      const dataFallback = ultimaDataLogPorAulaMap.get(chaveAula);
+      if (dataFallback) {
+        primeiraDataConclusaoMap.set(chaveAula, dataFallback);
+      }
     }
   });
 
@@ -564,7 +581,7 @@ export function obterMetricasReconciliadasAula(
     };
   }
 
-  const logsAula = (historico || []).filter(l => Boolean(l) && l.aulaId === aula.id);
+  const logsAula = (historico || []).filter(l => isLogTcuLocal(l) && l.aulaId === aula.id);
   const sessoesCount = logsAula.length;
 
   let horasLogs = 0;
@@ -594,11 +611,9 @@ export function obterMetricasReconciliadasAula(
   const erAulaNorm = Math.max(0, qAulaNorm - acAulaNorm);
 
   const usarLogsQuestoes = questoesLogs >= qAulaNorm && sessoesCount > 0;
-  const questoesResolvidas = usarLogsQuestoes ? questoesLogs : Math.max(questoesLogs, qAulaNorm);
-  const questoesAcertadas = usarLogsQuestoes
-    ? acertosLogs
-    : Math.min(questoesResolvidas, Math.max(acertosLogs, acAulaNorm));
-  const questoesErradas = Math.max(0, questoesResolvidas - questoesAcertadas);
+  const questoesResolvidas = usarLogsQuestoes ? questoesLogs : qAulaNorm;
+  const questoesAcertadas = usarLogsQuestoes ? acertosLogs : acAulaNorm;
+  const questoesErradas = usarLogsQuestoes ? errosLogs : erAulaNorm;
 
   const horasAula = Math.max(0, aula.horasEstudadas || 0);
   const horasEstudadas = Number(Math.max(horasLogs, horasAula).toFixed(2));

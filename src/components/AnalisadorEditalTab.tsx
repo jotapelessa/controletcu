@@ -1,11 +1,30 @@
 import React, { useState, useEffect } from 'react';
-import { Materia, Aula, StatusAula } from '../types';
-import { Sparkles, FileText, Calendar, DollarSign, Award, RefreshCcw, Trash2, ArrowLeft, CheckCircle, AlertTriangle, ChevronDown, ChevronUp, Layers, Flame } from 'lucide-react';
+import { Materia, Aula, StatusAula, LogSessao } from '../types';
+import { Sparkles, FileText, Calendar, DollarSign, Award, RefreshCcw, Trash2, ArrowLeft, CheckCircle, AlertTriangle, ChevronDown, ChevronUp, Layers, Flame, BookOpen, CheckSquare, Download } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { salvarEditalAnalisado, obterEditalAnalisado, removerEditalAnalisado } from '../utils/editalService';
 import { registrarConsumoTokens } from '../utils/geminiTokenTracker';
+import { mesclarEditalComMaterias } from '../utils/aulaUtils';
+import { MODELOS_GEMINI_FALLBACK } from '../utils/iaPromptUtils';
+import { buildResumoTopicosPlanoEstudos } from '../utils/editalContextUtils';
 
-export default function AnalisadorEditalTab() {
+export interface AnalisadorEditalTabProps {
+  materias?: Materia[];
+  historico?: LogSessao[];
+  onImportarEditalCompleto?: (
+    novasMaterias: Materia[],
+    novoCicloItens: any[],
+    banca: string,
+    totalQuestoes: number,
+    simuladoDist: any
+  ) => void;
+}
+
+export default function AnalisadorEditalTab({
+  materias = [],
+  historico = [],
+  onImportarEditalCompleto
+}: AnalisadorEditalTabProps = {}) {
   // Rascunho persistido no localStorage para evitar perda de dados ao navegar entre abas
   const [editalText, setEditalText] = useState(() => localStorage.getItem('superestrategico_edital_buffer_text') || '');
   const [extractedEdital, setExtractedEdital] = useState<any>(() => {
@@ -75,6 +94,57 @@ export default function AnalisadorEditalTab() {
       setSelectedMateriaId(null);
     }
   }, [extractedEdital]);
+
+  // Métricas de Cobertura do Edital vs Plano de Estudos Existente (ACH-F6-04: guarda de tópicos parciais)
+  const totalAulasExistentes = (materias || []).reduce((acc, m) => acc + (m.aulas?.length || 0), 0);
+  const totalAulasConcluidas = (materias || []).reduce((acc, m) => acc + (m.aulas?.filter(a => {
+    const temTopicosParciaisPendentes = Boolean(
+      a.topicos &&
+      a.topicos.length > 0 &&
+      a.topicos.some(t => t.concluido) &&
+      a.topicos.some(t => !t.concluido)
+    );
+    return (a.status === StatusAula.Concluido || (a.progressoPercentual ?? 0) >= 100) && !temTopicosParciaisPendentes;
+  }).length || 0), 0);
+  
+  const editalMaterias = extractedEdital?.materias_planejador || [];
+  const totalDisciplinasEdital = editalMaterias.length;
+  const totalTopicosEdital = editalMaterias.reduce((acc: number, m: any) => acc + (m.aulas?.length || 0), 0);
+
+  const materiasCorrespondentes = editalMaterias.filter((em: any) => {
+    const emNome = (em.nome || '').toLowerCase().trim();
+    const emSigla = (em.sigla || '').toLowerCase().trim();
+    return (materias || []).some(m => {
+      const mNome = (m.nome || '').toLowerCase().trim();
+      const mSigla = (m.sigla || '').toLowerCase().trim();
+      return (
+        m.id === em.id ||
+        (mSigla && emSigla && mSigla === emSigla) ||
+        (mNome && emNome && (mNome === emNome || mNome.includes(emNome) || emNome.includes(mNome)))
+      );
+    });
+  }).length;
+
+  const percentualDisciplinasCobertas = totalDisciplinasEdital > 0
+    ? Math.round((materiasCorrespondentes / totalDisciplinasEdital) * 100)
+    : 0;
+
+  const handleAplicarGradeAoPlano = () => {
+    if (!extractedEdital || !onImportarEditalCompleto) return;
+    
+    if (!window.confirm("Deseja aplicar a grade do edital ao seu plano de estudos? Isso atualizará suas matérias, ciclo de estudos e modelo de simulado com base no edital analisado, preservando o histórico das aulas existentes.")) {
+      return;
+    }
+
+    const novasMaterias = mesclarEditalComMaterias(materias || [], editalMaterias);
+
+    const novoCicloItens = extractedEdital.ciclo_estudo_sugerido || [];
+    const banca = extractedEdital.identificacao?.banca || extractedEdital.simulado_distribuicao?.banca || 'Banca Oficial';
+    const totalQuestoes = extractedEdital.simulado_distribuicao?.totalQuestoes || 100;
+    const simuladoDist = extractedEdital.simulado_distribuicao?.distribuicao || {};
+
+    onImportarEditalCompleto(novasMaterias, novoCicloItens, banca, totalQuestoes, simuladoDist);
+  };
 
   const extrairTextoDePdf = async (file: File) => {
     if (file.size > 15 * 1024 * 1024) {
@@ -216,6 +286,7 @@ export default function AnalisadorEditalTab() {
     try {
       const userApiKey = localStorage.getItem('superestrategico_user_gemini_api_key');
       let parsedData: any = null;
+      const contextoPlanoEstudos = buildResumoTopicosPlanoEstudos(materias);
 
       const systemPrompt = `Você é o Super Analisador de Editais do SuperEstrategico. Sua função é ler o texto completo de um edital de concurso público ou processo seletivo e extrair todas as informações de forma precisa, organizada e estruturada, focando na montagem automática do plano de estudos do aluno.
 
@@ -270,7 +341,7 @@ Texto do Edital para Análise:
 """
 ${editalText}
 """
-
+${contextoPlanoEstudos ? `\nCONTEXTO DO PLANO DE ESTUDOS ATUAL DO ALUNO (cruzamento tópico-a-tópico):\n${contextoPlanoEstudos}\n` : ''}
 Retorne o JSON conforme a estrutura abaixo:
 {
   "identificacao": {
@@ -359,7 +430,7 @@ Retorne o JSON conforme a estrutura abaixo:
           { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' }
         ];
 
-        const modelsToTry = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.1-flash-lite'];
+        const modelsToTry = [...MODELOS_GEMINI_FALLBACK];
         let response: Response | null = null;
         let data: any = {};
         let lastError = '';
@@ -426,7 +497,7 @@ Retorne o JSON conforme a estrutura abaixo:
           registrarConsumoTokens({
             feature: 'edital',
             featureName: 'Análise de Edital',
-            model: usedModel || 'gemini-3.5-flash',
+            model: usedModel || MODELOS_GEMINI_FALLBACK[0],
             promptTokens: data.usageMetadata.promptTokenCount,
             candidatesTokens: data.usageMetadata.candidatesTokenCount,
             totalTokens: data.usageMetadata.totalTokenCount
@@ -444,7 +515,10 @@ Retorne o JSON conforme a estrutura abaixo:
             ...(token ? { "Authorization": `Bearer ${token}` } : {}),
             ...(userApiKey ? { "X-Gemini-Api-Key": userApiKey } : {})
           },
-          body: JSON.stringify({ editalText })
+          body: JSON.stringify({
+            editalText,
+            ...(contextoPlanoEstudos ? { contextoPlanoEstudos } : {})
+          })
         });
 
         const data = await response.json();
@@ -462,7 +536,7 @@ Retorne o JSON conforme a estrutura abaixo:
           registrarConsumoTokens({
             feature: 'edital',
             featureName: 'Análise de Edital',
-            model: 'gemini-3.5-flash',
+            model: data.modeloUtilizado || 'gemini-2.5-flash',
             promptTokens: data.usageMetadata.promptTokenCount,
             candidatesTokens: data.usageMetadata.candidatesTokenCount,
             totalTokens: data.usageMetadata.totalTokenCount
@@ -698,7 +772,7 @@ Retorne o JSON conforme a estrutura abaixo:
                   </div>
                 )}
 
-                <div className="flex justify-between items-center pt-1">
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 pt-1">
                   <span className="text-[10px] text-[#64748B] font-mono">
                     {editalText.length} caracteres no buffer
                   </span>
@@ -706,7 +780,7 @@ Retorne o JSON conforme a estrutura abaixo:
                     type="button"
                     onClick={analisarEditalComIA}
                     disabled={aiImportando || !editalText.trim()}
-                    className="px-5 py-2.5 bg-[#C5A059] hover:bg-[#C5A059]/90 disabled:opacity-50 disabled:cursor-not-allowed text-black font-bold text-xs rounded-lg transition-all cursor-pointer flex items-center gap-1.5 shadow-md shadow-[#C5A059]/10"
+                    className="w-full sm:w-auto px-5 py-2.5 bg-[#C5A059] hover:bg-[#C5A059]/90 disabled:opacity-50 disabled:cursor-not-allowed text-black font-bold text-xs rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 shadow-md shadow-[#C5A059]/10 min-h-[44px]"
                   >
                     <Sparkles size={13} /> Analisar Edital com IA
                   </button>
@@ -753,6 +827,39 @@ Retorne o JSON conforme a estrutura abaixo:
                 <span className="text-[9px] font-mono font-bold text-[#64748B] uppercase tracking-wider">Banca / Órgão</span>
                 <span className="text-sm font-bold text-white truncate">{extractedEdital.identificacao?.banca || 'Não definida'}</span>
                 <span className="text-[9px] text-[#94A3B8] truncate">{extractedEdital.identificacao?.orgao || '-'}</span>
+              </div>
+            </div>
+
+            {/* Card de Cobertura do Edital vs Plano de Estudos */}
+            <div className="bg-gradient-to-r from-[#111622] via-[#161B26] to-[#111622] border border-[#C5A059]/30 rounded-xl p-4 shadow-sm relative overflow-hidden">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-lg bg-[#C5A059]/10 border border-[#C5A059]/30 flex items-center justify-center shrink-0">
+                    <BookOpen size={20} className="text-[#C5A059]" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h4 className="text-sm font-bold text-white">Cobertura do Edital vs Plano de Estudos</h4>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#C5A059]/15 text-[#C5A059] border border-[#C5A059]/30 font-bold">
+                        {percentualDisciplinasCobertas}% Coberto
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] mt-0.5">
+                      {materiasCorrespondentes} de {totalDisciplinasEdital} disciplinas identificadas no seu banco de estudos ({totalAulasConcluidas}/{totalAulasExistentes} aulas concluídas no plano atual).
+                    </p>
+                  </div>
+                </div>
+
+                {onImportarEditalCompleto && (
+                  <button
+                    type="button"
+                    onClick={handleAplicarGradeAoPlano}
+                    className="cursor-pointer px-4 py-2 bg-gradient-to-r from-[#C5A059] to-[#DFB76C] hover:opacity-95 text-[#0A0D14] font-bold text-xs rounded-lg shadow-sm transition-all flex items-center justify-center gap-2 shrink-0"
+                  >
+                    <Download size={14} className="stroke-[2.5]" />
+                    <span>Aplicar Grade ao Plano de Estudos</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -806,7 +913,7 @@ Retorne o JSON conforme a estrutura abaixo:
             {/* Master-Detail Verticalization */}
             <div className="flex flex-col md:flex-row gap-4">
               {/* Left Sidebar: Disciplines List */}
-              <div className="md:w-1/3 flex flex-col gap-2 sticky top-6 self-start">
+              <div className="w-full md:w-1/3 flex flex-col gap-2 md:sticky md:top-6 md:self-start">
                 <h5 className="text-[10px] font-mono font-bold uppercase tracking-wider text-[#94A3B8] mb-1">
                   Matérias Mapeadas
                 </h5>
@@ -818,8 +925,15 @@ Retorne o JSON conforme a estrutura abaixo:
                       <button
                         key={mat.id}
                         type="button"
-                        onClick={() => setSelectedMateriaId(mat.id)}
-                        className={`text-left p-2.5 rounded-lg border transition-all duration-200 flex items-center gap-2.5 ${isSelected ? 'bg-[#1E293B] border-[#C5A059] shadow-sm shadow-[#C5A059]/10' : 'bg-[#111622] border-[#1E293B] hover:border-[#2D3748] hover:bg-[#161B26]'}`}
+                        onClick={() => {
+                          setSelectedMateriaId(mat.id);
+                          if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                            setTimeout(() => {
+                              document.getElementById('edital-materia-detalhes-container')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }, 50);
+                          }
+                        }}
+                        className={`text-left p-2.5 rounded-lg border transition-all duration-200 flex items-center gap-2.5 active:scale-95 touch-manipulation cursor-pointer ${isSelected ? 'bg-[#1E293B] border-[#C5A059] shadow-sm shadow-[#C5A059]/10' : 'bg-[#111622] border-[#1E293B] hover:border-[#2D3748] hover:bg-[#161B26]'}`}
                       >
                         <div className="w-1.5 h-8 rounded-full shrink-0" style={{ backgroundColor: mat.cor || '#64748b' }} />
                         <div className="flex flex-col min-w-0 flex-1">
@@ -833,7 +947,7 @@ Retorne o JSON conforme a estrutura abaixo:
               </div>
 
               {/* Right Detail: Selected Discipline Verticalization */}
-              <div className="md:w-2/3 bg-[#111622] border border-[#1E293B] rounded-xl flex flex-col">
+              <div id="edital-materia-detalhes-container" className="w-full md:w-2/3 bg-[#111622] border border-[#1E293B] rounded-xl flex flex-col scroll-mt-20">
                 {selectedMateriaId ? (() => {
                   const selectedMat = extractedEdital.materias_planejador?.find((m: any) => m.id === selectedMateriaId);
                   if (!selectedMat) return null;
@@ -956,7 +1070,7 @@ Retorne o JSON conforme a estrutura abaixo:
             </div>
 
             {/* Ações de Navegação */}
-            <div className="flex justify-end pt-3 border-t border-[#1E293B]">
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2.5 pt-3 border-t border-[#1E293B]">
               <button
                 type="button"
                 onClick={async () => {
@@ -968,10 +1082,20 @@ Retorne o JSON conforme a estrutura abaixo:
                     await removerEditalAnalisado();
                   }
                 }}
-                className="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-lg transition-colors cursor-pointer flex items-center gap-1.5"
+                className="w-full sm:w-auto min-h-[42px] px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5 touch-manipulation active:scale-98"
               >
-                <RefreshCcw size={13} /> Nova Análise
+                <RefreshCcw size={14} /> Nova Análise
               </button>
+
+              {onImportarEditalCompleto && (
+                <button
+                  type="button"
+                  onClick={handleAplicarGradeAoPlano}
+                  className="w-full sm:w-auto min-h-[44px] px-5 py-2.5 bg-[#C5A059] hover:bg-[#DFB76C] text-[#0A0D14] font-bold text-xs rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-sm touch-manipulation active:scale-98"
+                >
+                  <Download size={15} className="stroke-[2.5]" /> Aplicar Grade ao Plano
+                </button>
+              )}
             </div>
           </div>
         )}

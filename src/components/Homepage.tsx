@@ -274,25 +274,25 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
             <Sparkles size={13} /> Planejamento de Estudos para Concursos
           </div>
           
-          <h2 className="text-4xl md:text-6xl font-display font-extrabold tracking-tight text-white leading-tight">
+          <h2 className="text-3xl sm:text-5xl md:text-6xl font-display font-extrabold tracking-tight text-white leading-tight">
             {content.heroTitle}
           </h2>
           
-          <p className="text-base md:text-lg text-[#94A3B8] max-w-3xl mx-auto leading-relaxed font-sans">
+          <p className="text-sm sm:text-base md:text-lg text-[#94A3B8] max-w-3xl mx-auto leading-relaxed font-sans">
             {content.heroSubtitle}
           </p>
 
-          <div className="flex flex-col sm:flex-row justify-center gap-4 pt-4">
+          <div className="flex flex-col sm:flex-row justify-center gap-3 sm:gap-4 pt-4">
             <button
               onClick={onLoginClick}
-              className="px-8 py-4 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-extrabold rounded text-sm tracking-widest uppercase flex items-center justify-center gap-2 transition-all duration-300 hover:scale-[1.01] active:scale-[0.99] cursor-pointer shadow-lg shadow-[#C5A059]/10"
+              className="px-6 sm:px-8 py-3.5 sm:py-4 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-extrabold rounded text-xs sm:text-sm tracking-widest uppercase flex items-center justify-center gap-2 transition-all duration-300 hover:scale-[1.01] active:scale-[0.99] cursor-pointer shadow-lg shadow-[#C5A059]/10"
             >
               <Play size={16} fill="black" />
               {content.heroBtnText}
             </button>
             <a
               href="#precos"
-              className="px-8 py-4 bg-[#1E293B] hover:bg-[#1E293B]/80 text-white font-bold border border-[#2D3748] rounded text-sm tracking-wider uppercase flex items-center justify-center transition-colors"
+              className="px-6 sm:px-8 py-3.5 sm:py-4 bg-[#1E293B] hover:bg-[#1E293B]/80 text-white font-bold border border-[#2D3748] rounded text-xs sm:text-sm tracking-wider uppercase flex items-center justify-center transition-colors"
             >
               Ver Planos de Assinatura
             </a>
@@ -306,15 +306,15 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
           ========================================================================= */}
 
       {/* SEÇÃO 1: PAINEL GERAL (DASHBOARD METRICAS) - Direita: Mockup */}
-      <section className="py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
-        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <section className="py-12 sm:py-16 lg:py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
+        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           
           {/* Texto Explicativo (Esquerda) */}
-          <div className="lg:col-span-5 space-y-6">
+          <div className="lg:col-span-5 space-y-4 sm:space-y-6">
             <span className="text-xs text-[#C5A059] font-mono tracking-widest uppercase block">
               {content.sections[0]?.badge}
             </span>
-            <h3 className="text-3xl font-display font-bold text-white leading-tight">
+            <h3 className="text-2xl sm:text-3xl font-display font-bold text-white leading-tight">
               {content.sections[0]?.title}
             </h3>
             <p className="text-sm text-[#94A3B8] leading-relaxed">
@@ -338,26 +338,26 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 block" />
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 block" />
               </div>
-              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-8 py-0.5 rounded font-mono truncate">
+              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-4 sm:px-8 py-0.5 rounded font-mono truncate">
                 superestrategico.com/painel-geral
               </div>
             </div>
             
-            <div className="p-6 md:p-8 space-y-6">
-              <div className="grid grid-cols-3 gap-3">
-                <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center">
+            <div className="p-4 sm:p-6 md:p-8 space-y-4 sm:space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3">
+                <div className="bg-[#0C0E12] border border-[#1E293B] p-3 sm:p-4 rounded text-center">
                   <span className="text-[9px] font-mono text-[#64748B] uppercase block">Total Estudado</span>
-                  <span className="text-xl font-bold text-white font-mono block mt-1">142h 15m</span>
+                  <span className="text-lg sm:text-xl font-bold text-white font-mono block mt-1">142h 15m</span>
                   <span className="text-[8px] text-emerald-400 font-mono block mt-1">📈 Ativo</span>
                 </div>
-                <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center">
+                <div className="bg-[#0C0E12] border border-[#1E293B] p-3 sm:p-4 rounded text-center">
                   <span className="text-[9px] font-mono text-[#64748B] uppercase block">Questões Feitas</span>
-                  <span className="text-xl font-bold text-white font-mono block mt-1">1.840</span>
+                  <span className="text-lg sm:text-xl font-bold text-white font-mono block mt-1">1.840</span>
                   <span className="text-[8px] text-[#C5A059] font-mono block mt-1">Geral / Bancas</span>
                 </div>
-                <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center">
+                <div className="bg-[#0C0E12] border border-[#1E293B] p-3 sm:p-4 rounded text-center">
                   <span className="text-[9px] font-mono text-[#64748B] uppercase block">Aproveitamento</span>
-                  <span className="text-xl font-bold text-[#C5A059] font-mono block mt-1">82.4%</span>
+                  <span className="text-lg sm:text-xl font-bold text-[#C5A059] font-mono block mt-1">82.4%</span>
                   <span className="text-[8px] text-emerald-400 font-mono block mt-1">Meta: 90%</span>
                 </div>
               </div>
@@ -378,8 +378,8 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
       </section>
 
       {/* SEÇÃO 2: CICLOS DE ESTUDOS - Esquerda: Mockup, Direita: Texto */}
-      <section className="py-24 bg-[#0C0E12] border-b border-[#1E293B]/60">
-        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <section className="py-12 sm:py-16 lg:py-24 bg-[#0C0E12] border-b border-[#1E293B]/60">
+        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           
           {/* Mockup do Ciclo (Esquerda no desktop, topo no mobile) */}
           <div className="lg:col-span-7 bg-[#0F172A] border border-[#1E293B] rounded-lg overflow-hidden shadow-2xl order-last lg:order-first">
@@ -389,12 +389,12 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 block" />
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 block" />
               </div>
-              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-8 py-0.5 rounded font-mono truncate">
+              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-4 sm:px-8 py-0.5 rounded font-mono truncate">
                 superestrategico.com/ciclos
               </div>
             </div>
             
-            <div className="p-6 md:p-8 space-y-5">
+            <div className="p-4 sm:p-6 md:p-8 space-y-4 sm:space-y-5">
               <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded space-y-2">
                 <div className="flex justify-between items-center text-xs">
                   <span className="font-bold text-[#E2E8F0]">Fila Sequencial: Ciclo 01</span>
@@ -405,27 +405,27 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                <div className="bg-[#0F172A] border-2 border-[#C5A059] p-4 rounded text-center space-y-2 relative overflow-hidden">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-3">
+                <div className="bg-[#0F172A] border-2 border-[#C5A059] p-3 sm:p-4 rounded text-center space-y-1.5 sm:space-y-2 relative overflow-hidden">
                   <div className="absolute top-0 right-0 bg-[#C5A059] text-black font-extrabold text-[8px] uppercase px-1 py-0.5 tracking-wider font-mono">Foco</div>
                   <span className="text-xs bg-[#C5A059]/15 text-[#C5A059] px-2 py-0.5 rounded font-mono font-bold uppercase block">CONTR</span>
                   <h5 className="text-[11px] font-bold text-white pt-1 truncate">Controle Ext.</h5>
                   <p className="text-[9px] text-[#94A3B8]">Meta: 1h30</p>
                 </div>
 
-                <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center space-y-2 opacity-80">
+                <div className="bg-[#0C0E12] border border-[#1E293B] p-3 sm:p-4 rounded text-center space-y-1.5 sm:space-y-2 opacity-80">
                   <span className="text-xs bg-[#1E293B] text-[#94A3B8] px-2 py-0.5 rounded font-mono uppercase block">CONST</span>
                   <h5 className="text-[11px] font-bold text-white pt-1 truncate">Constitucional</h5>
                   <p className="text-[9px] text-[#64748B]">Meta: 2h00</p>
                 </div>
 
-                <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center space-y-2 opacity-80">
+                <div className="bg-[#0C0E12] border border-[#1E293B] p-3 sm:p-4 rounded text-center space-y-1.5 sm:space-y-2 opacity-80">
                   <span className="text-xs bg-[#1E293B] text-[#94A3B8] px-2 py-0.5 rounded font-mono uppercase block">AUDI</span>
                   <h5 className="text-[11px] font-bold text-white pt-1 truncate">Auditoria</h5>
                   <p className="text-[9px] text-[#64748B]">Meta: 1h30</p>
                 </div>
 
-                <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded text-center space-y-2 opacity-80">
+                <div className="bg-[#0C0E12] border border-[#1E293B] p-3 sm:p-4 rounded text-center space-y-1.5 sm:space-y-2 opacity-80">
                   <span className="text-xs bg-[#1E293B] text-[#94A3B8] px-2 py-0.5 rounded font-mono uppercase block">ESTAT</span>
                   <h5 className="text-[11px] font-bold text-white pt-1 truncate">Estatística</h5>
                   <p className="text-[9px] text-[#64748B]">Meta: 1h00</p>
@@ -435,11 +435,11 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
           </div>
 
           {/* Texto Explicativo (Direita) */}
-          <div className="lg:col-span-5 space-y-6 order-first lg:order-last">
+          <div className="lg:col-span-5 space-y-4 sm:space-y-6 order-first lg:order-last">
             <span className="text-xs text-[#C5A059] font-mono tracking-widest uppercase block">
               {content.sections[1]?.badge}
             </span>
-            <h3 className="text-3xl font-display font-bold text-white leading-tight">
+            <h3 className="text-2xl sm:text-3xl font-display font-bold text-white leading-tight">
               {content.sections[1]?.title}
             </h3>
             <p className="text-sm text-[#94A3B8] leading-relaxed">
@@ -459,15 +459,15 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
       </section>
 
       {/* SEÇÃO 3: CRONÔMETRO & GABARITO - Direita: Mockup */}
-      <section className="py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
-        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <section className="py-12 sm:py-16 lg:py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
+        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           
           {/* Texto Explicativo (Esquerda) */}
-          <div className="lg:col-span-5 space-y-6">
+          <div className="lg:col-span-5 space-y-4 sm:space-y-6">
             <span className="text-xs text-[#C5A059] font-mono tracking-widest uppercase block">
               {content.sections[2]?.badge}
             </span>
-            <h3 className="text-3xl font-display font-bold text-white leading-tight">
+            <h3 className="text-2xl sm:text-3xl font-display font-bold text-white leading-tight">
               {content.sections[2]?.title}
             </h3>
             <p className="text-sm text-[#94A3B8] leading-relaxed">
@@ -491,12 +491,12 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 block" />
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 block" />
               </div>
-              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-8 py-0.5 rounded font-mono truncate">
+              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-4 sm:px-8 py-0.5 rounded font-mono truncate">
                 superestrategico.com/estudo-ativo
               </div>
             </div>
             
-            <div className="p-6 md:p-8 space-y-4">
+            <div className="p-4 sm:p-6 md:p-8 space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
                 
                 {/* Timer Mock */}
@@ -546,8 +546,8 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
       </section>
 
       {/* SEÇÃO 4: CRONOGRAMA SEMANAL - Esquerda: Mockup, Direita: Texto */}
-      <section className="py-24 bg-[#0C0E12] border-b border-[#1E293B]/60">
-        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <section className="py-12 sm:py-16 lg:py-24 bg-[#0C0E12] border-b border-[#1E293B]/60">
+        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           
           {/* Mockup do Cronograma (Esquerda) */}
           <div className="lg:col-span-7 bg-[#0F172A] border border-[#1E293B] rounded-lg overflow-hidden shadow-2xl order-last lg:order-first">
@@ -557,12 +557,12 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 block" />
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 block" />
               </div>
-              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-8 py-0.5 rounded font-mono truncate">
+              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-4 sm:px-8 py-0.5 rounded font-mono truncate">
                 superestrategico.com/planejamento
               </div>
             </div>
             
-            <div className="p-6 md:p-8 space-y-4">
+            <div className="p-4 sm:p-6 md:p-8 space-y-4">
               <div className="grid grid-cols-2 md:grid-cols-7 gap-2">
                 {[
                   { dia: 'Seg', m1: 'CONTR', h1: '2h', m2: 'CONST', h2: '2h' },
@@ -618,15 +618,15 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
       </section>
 
       {/* SEÇÃO 5: MATERIAL ESTRATÉGIA (EDITAL) - Direita: Mockup */}
-      <section className="py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
-        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <section className="py-12 sm:py-16 lg:py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
+        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           
           {/* Texto Explicativo (Esquerda) */}
-          <div className="lg:col-span-5 space-y-6">
+          <div className="lg:col-span-5 space-y-4 sm:space-y-6">
             <span className="text-xs text-[#C5A059] font-mono tracking-widest uppercase block">
               {content.sections[4]?.badge}
             </span>
-            <h3 className="text-3xl font-display font-bold text-white leading-tight">
+            <h3 className="text-2xl sm:text-3xl font-display font-bold text-white leading-tight">
               {content.sections[4]?.title}
             </h3>
             <p className="text-sm text-[#94A3B8] leading-relaxed">
@@ -650,12 +650,12 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 block" />
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 block" />
               </div>
-              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-8 py-0.5 rounded font-mono truncate">
+              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-4 sm:px-8 py-0.5 rounded font-mono truncate">
                 superestrategico.com/cursos
               </div>
             </div>
             
-            <div className="p-6 md:p-8 space-y-3">
+            <div className="p-4 sm:p-6 md:p-8 space-y-3">
               <div className="bg-[#0C0E12] border border-[#1E293B] rounded overflow-hidden">
                 <div className="bg-[#1E293B]/40 p-3 flex justify-between items-center text-xs font-bold text-[#E2E8F0] font-mono">
                   <span>Direito Constitucional (CONST)</span>
@@ -663,21 +663,21 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 </div>
 
                 <div className="p-3 divide-y divide-[#1E293B]/60 text-xs">
-                  <div className="py-2 flex justify-between items-center">
-                    <span className="text-[#E2E8F0]">Aula 00: Direitos Fundamentais</span>
-                    <span className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 px-2 py-0.5 rounded text-[9px] font-bold">Concluído</span>
+                  <div className="py-2 flex justify-between items-center gap-2">
+                    <span className="text-[#E2E8F0] truncate flex-1">Aula 00: Direitos Fundamentais</span>
+                    <span className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 px-2 py-0.5 rounded text-[9px] font-bold shrink-0">Concluído</span>
                   </div>
-                  <div className="py-2 flex justify-between items-center">
-                    <span className="text-[#E2E8F0]">Aula 01: Organização do Estado</span>
-                    <span className="bg-[#C5A059]/10 border border-[#C5A059]/30 text-[#C5A059] px-2 py-0.5 rounded text-[9px] font-bold">Lendo PDF</span>
+                  <div className="py-2 flex justify-between items-center gap-2">
+                    <span className="text-[#E2E8F0] truncate flex-1">Aula 01: Organização do Estado</span>
+                    <span className="bg-[#C5A059]/10 border border-[#C5A059]/30 text-[#C5A059] px-2 py-0.5 rounded text-[9px] font-bold shrink-0">Lendo PDF</span>
                   </div>
-                  <div className="py-2 flex justify-between items-center">
-                    <span className="text-[#E2E8F0]">Aula 02: Poder Legislativo & Controle</span>
-                    <span className="bg-blue-500/10 border border-blue-500/30 text-blue-400 px-2 py-0.5 rounded text-[9px] font-bold">Assistindo Vídeo</span>
+                  <div className="py-2 flex justify-between items-center gap-2">
+                    <span className="text-[#E2E8F0] truncate flex-1">Aula 02: Poder Legislativo & Controle</span>
+                    <span className="bg-blue-500/10 border border-blue-500/30 text-blue-400 px-2 py-0.5 rounded text-[9px] font-bold shrink-0">Assistindo Vídeo</span>
                   </div>
-                  <div className="py-2 flex justify-between items-center">
-                    <span className="text-[#E2E8F0]">Aula 03: Fiscalização Contábil & Fin.</span>
-                    <span className="bg-[#1E293B] text-[#64748B] px-2 py-0.5 rounded text-[9px]">Não Iniciado</span>
+                  <div className="py-2 flex justify-between items-center gap-2">
+                    <span className="text-[#E2E8F0] truncate flex-1">Aula 03: Fiscalização Contábil & Fin.</span>
+                    <span className="bg-[#1E293B] text-[#64748B] px-2 py-0.5 rounded text-[9px] shrink-0">Não Iniciado</span>
                   </div>
                 </div>
               </div>
@@ -688,8 +688,8 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
       </section>
 
       {/* SEÇÃO 6: SIMULADOS & REVISÕES - Esquerda: Mockup, Direita: Texto */}
-      <section className="py-24 bg-[#0C0E12] border-b border-[#1E293B]/60">
-        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <section className="py-12 sm:py-16 lg:py-24 bg-[#0C0E12] border-b border-[#1E293B]/60">
+        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           
           {/* Mockup do Histórico de Simulados (Esquerda) */}
           <div className="lg:col-span-7 bg-[#0F172A] border border-[#1E293B] rounded-lg overflow-hidden shadow-2xl order-last lg:order-first">
@@ -699,12 +699,12 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 block" />
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 block" />
               </div>
-              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-8 py-0.5 rounded font-mono truncate">
+              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-4 sm:px-8 py-0.5 rounded font-mono truncate">
                 superestrategico.com/revisoes-simulados
               </div>
             </div>
             
-            <div className="p-6 md:p-8 space-y-4">
+            <div className="p-4 sm:p-6 md:p-8 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* Simulados Card */}
                 <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded space-y-3">
@@ -732,17 +732,17 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                     <div className="flex items-center gap-2">
                       <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
                       <span className="text-[#94A3B8] truncate flex-1">Revisão 24h: CONTR - Aula 03</span>
-                      <span className="text-[9px] text-amber-400 font-mono">Amanhã</span>
+                      <span className="text-[9px] text-amber-400 font-mono shrink-0">Amanhã</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="w-1.5 h-1.5 rounded-full bg-[#64748B] shrink-0" />
                       <span className="text-[#94A3B8] truncate flex-1">Revisão 7d: CONST - Aula 01</span>
-                      <span className="text-[9px] text-[#64748B] font-mono">Em 3 dias</span>
+                      <span className="text-[9px] text-[#64748B] font-mono shrink-0">Em 3 dias</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="w-1.5 h-1.5 rounded-full bg-[#64748B] shrink-0" />
                       <span className="text-[#94A3B8] truncate flex-1">Revisão 30d: PORT - Aula 00</span>
-                      <span className="text-[9px] text-[#64748B] font-mono">Em 8 dias</span>
+                      <span className="text-[9px] text-[#64748B] font-mono shrink-0">Em 8 dias</span>
                     </div>
                   </div>
                 </div>
@@ -751,11 +751,11 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
           </div>
 
           {/* Texto Explicativo (Direita) */}
-          <div className="lg:col-span-5 space-y-6 order-first lg:order-last">
+          <div className="lg:col-span-5 space-y-4 sm:space-y-6 order-first lg:order-last">
             <span className="text-xs text-[#C5A059] font-mono tracking-widest uppercase block">
               {content.sections[5]?.badge}
             </span>
-            <h3 className="text-3xl font-display font-bold text-white leading-tight">
+            <h3 className="text-2xl sm:text-3xl font-display font-bold text-white leading-tight">
               {content.sections[5]?.title}
             </h3>
             <p className="text-sm text-[#94A3B8] leading-relaxed">
@@ -775,15 +775,15 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
       </section>
 
       {/* SEÇÃO 7: IA TUTOR COACH - Direita: Mockup */}
-      <section className="py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
-        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <section className="py-12 sm:py-16 lg:py-24 bg-[#080A0D] border-b border-[#1E293B]/60">
+        <div className="max-w-7xl mx-auto px-4 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           
           {/* Texto Explicativo (Esquerda) */}
-          <div className="lg:col-span-5 space-y-6">
+          <div className="lg:col-span-5 space-y-4 sm:space-y-6">
             <span className="text-xs text-[#C5A059] font-mono tracking-widest uppercase block">
               {content.sections[6]?.badge}
             </span>
-            <h3 className="text-3xl font-display font-bold text-white leading-tight">
+            <h3 className="text-2xl sm:text-3xl font-display font-bold text-white leading-tight">
               {content.sections[6]?.title}
             </h3>
             <p className="text-sm text-[#94A3B8] leading-relaxed">
@@ -807,12 +807,12 @@ export default function Homepage({ onLoginClick, cmsContent }: HomepageProps) {
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 block" />
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 block" />
               </div>
-              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-8 py-0.5 rounded font-mono truncate">
+              <div className="bg-[#1E293B] text-[#64748B] text-[10px] px-4 sm:px-8 py-0.5 rounded font-mono truncate">
                 superestrategico.com/ia-coach
               </div>
             </div>
             
-            <div className="p-6 md:p-8 space-y-4">
+            <div className="p-4 sm:p-6 md:p-8 space-y-4">
               <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-4 space-y-3">
                 <div className="flex items-center gap-2 border-b border-[#1E293B]/60 pb-2 text-[9px] text-[#64748B] uppercase font-mono">
                   <span>Análise de Fraquezas</span>

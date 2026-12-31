@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Materia, CicloEstudo, StatusAula, LogSessao, LogSessaoBatchItem } from '../types';
+import { Materia, Aula, CicloEstudo, StatusAula, LogSessao, LogSessaoBatchItem, TopicoAula, Simulado, RedacaoCorrigida } from '../types';
+import { alternarTopicoAula, isAulaConcluidaEfetiva } from '../utils/aulaUtils';
+import { getHojeBrasiliaStr, formatarDataBrasilia } from '../utils/dateUtils';
+import { obterMetricasReconciliadasAula, calcularMetricasConsolidadas } from '../utils/metricasConsolidadas';
 import { 
   Play, 
   Pause, 
@@ -23,42 +26,171 @@ import {
   ChevronRight,
   X,
   Plus,
-  Trash2
+  Trash2,
+  RefreshCw,
+  Clock,
+  Edit2,
+  Check
 } from 'lucide-react';
+import { ajustarEMesclarCiclo, obterTemposEOrdemDoPlanejamento, obterLinhaDoTempoAulas } from '../data';
+import { casarMateriaLog, isLogTcuLocal } from '../utils/historicoMerger';
+import TopicosAulaVisualizador from './TopicosAulaVisualizador';
+import ModalEditarTopicosAula from './ModalEditarTopicosAula';
 
 interface CicloProps {
   materias: Materia[];
   ciclo: CicloEstudo;
   historico: LogSessao[];
+  simulados?: Simulado[];
+  redacoes?: RedacaoCorrigida[];
   onSalvarCiclo: (novoCiclo: CicloEstudo) => void;
   onAdicionarLog: (novoLog: Omit<LogSessao, 'id'> | LogSessaoBatchItem | (Omit<LogSessao, 'id'> | LogSessaoBatchItem)[]) => void;
+  onAtualizarAula?: (materiaId: string, aulaAtualizada: Aula) => void;
+  onEditarLog?: (logId: string, updates: Partial<LogSessao>) => void;
+  onExcluirLog?: (logId: string) => void;
+  onLimparHistoricoMateria?: (materiaId: string) => Promise<void> | void;
 }
 
-export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvarCiclo, onAdicionarLog }: CicloProps) {
+export default function CicloEstudoSeccao({ materias, ciclo, historico, simulados = [], redacoes = [], onSalvarCiclo, onAdicionarLog, onAtualizarAula, onEditarLog, onExcluirLog, onLimparHistoricoMateria }: CicloProps) {
   // --- SUB ABA DE INTERFACE DE CICLOS ---
   const [subAba, setSubAba] = useState<'timer' | 'analytics'>('timer');
+  const [planejamentoTick, setPlanejamentoTick] = useState(0);
 
-  const currentSlot = ciclo.itens[ciclo.itemAtualIndice] || ciclo.itens[0];
+  // Estado para Edição Inline de Log na Tabela de Histórico de Ciclos
+  const [logEmEdicaoCicloId, setLogEmEdicaoCicloId] = useState<string | null>(null);
+  const [editCicloDuracaoMin, setEditCicloDuracaoMin] = useState<number>(0);
+  const [editCicloAcertos, setEditCicloAcertos] = useState<number>(0);
+  const [editCicloErros, setEditCicloErros] = useState<number>(0);
+  const [editCicloResolv, setEditCicloResolv] = useState<number>(0);
+  const [editCicloComentarios, setEditCicloComentarios] = useState<string>('');
+
+  // Estado para edição manual de tópicos diretamente do ciclo
+  const [aulaParaEditarTopicos, setAulaParaEditarTopicos] = useState<{ materia: Materia; aula: Aula } | null>(null);
+
+  // Ref de visibilidade do cronômetro principal (evita sobreposição da pílula flutuante em /ciclos)
+  const cronometroCardRef = useRef<HTMLDivElement | null>(null);
+  const [cronometroVisivel, setCronometroVisivel] = useState<boolean>(true);
+
+  // Diálogo de confirmação e toast não-bloqueantes (substituem window.confirm / window.alert)
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    tone?: 'danger' | 'warning';
+    onConfirm: () => void;
+  } | null>(null);
+  const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = window.setTimeout(() => setToastMsg(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [toastMsg]);
+
+  const handleToggleTopicoAula = (materiaId: string, aula: Aula, topicoId: string) => {
+    if (!aula.topicos || !onAtualizarAula) return;
+    const aulaAtualizada = alternarTopicoAula(aula, topicoId);
+    onAtualizarAula(materiaId, aulaAtualizada);
+  };
+
+  // Sincronização reativa de ciclos do edital fechados persistidos na nuvem/localStorage (ACH-F11-02)
+  const [ciclosFechadosBase, setCiclosFechadosBase] = useState<number>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_edital_ciclos_fechados') : null;
+      return saved ? parseInt(saved, 10) : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [metaPadrao, setMetaPadrao] = useState<number>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_meta_assertividade') : null;
+      const parsed = saved ? Number(saved) : NaN;
+      return Number.isFinite(parsed) && parsed >= 50 && parsed <= 100 ? Math.round(parsed) : 90;
+    } catch {
+      return 90;
+    }
+  });
+
+  useEffect(() => {
+    const handlePlanUpdate = () => {
+      setPlanejamentoTick(t => t + 1);
+      try {
+        const saved = localStorage.getItem('superestrategico_edital_ciclos_fechados');
+        if (saved) {
+          const parsed = parseInt(saved, 10);
+          if (!isNaN(parsed) && parsed !== ciclosFechadosBase) {
+            setCiclosFechadosBase(parsed);
+          }
+        }
+        const savedMetaAssert = localStorage.getItem('superestrategico_meta_assertividade');
+        if (savedMetaAssert !== null) {
+          const parsedAssert = Number(savedMetaAssert);
+          if (Number.isFinite(parsedAssert) && parsedAssert >= 50 && parsedAssert <= 100) {
+            const roundedAssert = Math.round(parsedAssert);
+            if (roundedAssert !== metaPadrao) {
+              setMetaPadrao(roundedAssert);
+            }
+          }
+        }
+      } catch {}
+    };
+    window.addEventListener('superestrategico_planejamento_updated', handlePlanUpdate);
+    window.addEventListener('superestrategico_config_updated', handlePlanUpdate);
+    window.addEventListener('superestrategico_dashboard_config_updated', handlePlanUpdate);
+    window.addEventListener('superestrategico_remote_sync', handlePlanUpdate);
+    return () => {
+      window.removeEventListener('superestrategico_planejamento_updated', handlePlanUpdate);
+      window.removeEventListener('superestrategico_config_updated', handlePlanUpdate);
+      window.removeEventListener('superestrategico_dashboard_config_updated', handlePlanUpdate);
+      window.removeEventListener('superestrategico_remote_sync', handlePlanUpdate);
+    };
+  }, [ciclosFechadosBase, metaPadrao]);
+
+  const infoPlanejamentoHoje = React.useMemo(
+    () => obterTemposEOrdemDoPlanejamento(materias),
+    [materias, planejamentoTick]
+  );
+
+  const cicloSeguro = React.useMemo(
+    () => ajustarEMesclarCiclo(ciclo, materias),
+    [ciclo, materias, planejamentoTick]
+  );
+
+  // Auto-reparo imediato caso o ciclo recebido tenha menos itens que o total de matérias (17)
+  useEffect(() => {
+    if (materias.length > 0 && (!ciclo?.itens || ciclo.itens.length < materias.length)) {
+      onSalvarCiclo(cicloSeguro);
+    }
+  }, [ciclo?.itens?.length, materias.length, cicloSeguro]);
+
+  const currentSlot = cicloSeguro.itens[cicloSeguro.itemAtualIndice] || cicloSeguro.itens[0];
   const materiaAtiva = materias.find(m => m.id === currentSlot?.materiaId) || materias[0];
 
   // State para o Cronômetro e Persistência Temporal Monotônica
   const [segundos, setSegundos] = useState<number>(() => {
     const saved = localStorage.getItem('superestrategico_timer_segundos');
     const wasRunning = localStorage.getItem('superestrategico_timer_rodando') === 'true';
+    const anchorStr = localStorage.getItem('superestrategico_timer_anchor_ms');
+    const baseStr = localStorage.getItem('superestrategico_timer_base_segundos');
     const lastTick = localStorage.getItem('superestrategico_timer_timestamp_ultimo_tick');
     const modoReg = localStorage.getItem('superestrategico_timer_modo_regressivo') === 'true';
     let baseSec = saved ? parseInt(saved, 10) : 0;
     if (isNaN(baseSec)) baseSec = 0;
 
-    // Se a página foi recarregada enquanto o cronômetro estava rodando, computa a diferença de tempo real
-    if (wasRunning && lastTick) {
-      const lastTickNum = parseInt(lastTick, 10);
-      if (!isNaN(lastTickNum) && lastTickNum > 0) {
-        const deltaSegundos = Math.max(0, Math.floor((Date.now() - lastTickNum) / 1000));
-        if (modoReg) {
-          baseSec = Math.max(0, baseSec - deltaSegundos);
-        } else {
-          baseSec = baseSec + deltaSegundos;
+    // Se o cronômetro estava rodando, prioriza a âncora monotônica
+    if (wasRunning) {
+      const anchorNum = anchorStr ? parseInt(anchorStr, 10) : 0;
+      const anchorBase = baseStr ? parseInt(baseStr, 10) : baseSec;
+      if (anchorNum > 0 && !isNaN(anchorBase)) {
+        const elapsed = Math.max(0, Math.floor((Date.now() - anchorNum) / 1000));
+        return modoReg ? Math.max(0, anchorBase - elapsed) : anchorBase + elapsed;
+      }
+      if (lastTick) {
+        const lastTickNum = parseInt(lastTick, 10);
+        if (!isNaN(lastTickNum) && lastTickNum > 0) {
+          const deltaSegundos = Math.max(0, Math.floor((Date.now() - lastTickNum) / 1000));
+          baseSec = modoReg ? Math.max(0, baseSec - deltaSegundos) : baseSec + deltaSegundos;
         }
       }
     }
@@ -92,9 +224,68 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
 
   const [horaInicio, setHoraInicio] = useState<string | null>(() => localStorage.getItem('superestrategico_timer_hora_inicio'));
   const [horaFim, setHoraFim] = useState<string | null>(() => localStorage.getItem('superestrategico_timer_hora_fim'));
+  const [avisoMultiAba, setAvisoMultiAba] = useState<boolean>(false);
+  const tabInstanceIdRef = React.useRef<string>(`tab_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
 
-  // Multi-Aulas Gabarito em Tempo Real (Map de aulaId -> { acertos: number[], erros: number[] })
-  const [gabaritoAulas, setGabaritoAulas] = useState<Record<string, { acertos: number[]; erros: number[] }>>(() => {
+  // Proteção de Concorrência Multi-Aba via BroadcastChannel e storage listener
+  useEffect(() => {
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+        bc = new BroadcastChannel('superestrategico_timer_lock');
+        bc.onmessage = (event) => {
+          const data = event.data;
+          if (data && data.senderId !== tabInstanceIdRef.current) {
+            if (data.type === 'TIMER_STARTED' || data.type === 'TIMER_TICK') {
+              if (rodando) {
+                // Outra aba iniciou o cronômetro concorrentemente; pausa esta aba para evitar corrida
+                setRodando(false);
+              }
+              setAvisoMultiAba(true);
+            } else if (data.type === 'TIMER_PAUSED' || data.type === 'TIMER_RESET') {
+              setAvisoMultiAba(false);
+            }
+          }
+        };
+      }
+    } catch {
+      // Fallback para ambientes sem BroadcastChannel
+    }
+
+    const handleStorageLock = (e: StorageEvent) => {
+      if (e.key === 'superestrategico_timer_active_tab_id') {
+        if (e.newValue && e.newValue !== tabInstanceIdRef.current) {
+          const isRodandoGlobally = localStorage.getItem('superestrategico_timer_rodando') === 'true';
+          if (isRodandoGlobally) {
+            setAvisoMultiAba(true);
+            if (rodando) setRodando(false);
+          } else {
+            setAvisoMultiAba(false);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('storage', handleStorageLock);
+
+    return () => {
+      window.removeEventListener('storage', handleStorageLock);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [rodando]);
+
+  // Multi-Aulas Gabarito em Tempo Real (Map de aulaId -> { acertos: number[], erros: number[], topicos?: Record<topicoId, { acertos, erros, concluido }> })
+  const [gabaritoAulas, setGabaritoAulas] = useState<Record<string, {
+    acertos: number[];
+    erros: number[];
+    topicos?: Record<string, { acertos: number; erros: number; concluido?: boolean }>;
+  }>>(() => {
     try {
       const saved = localStorage.getItem('superestrategico_timer_gabarito_multi_aulas');
       if (saved) return JSON.parse(saved);
@@ -135,6 +326,24 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
   useEffect(() => {
     localStorage.setItem('superestrategico_timer_modal_open', mostrarModalFoco.toString());
   }, [mostrarModalFoco]);
+
+  useEffect(() => {
+    const el = cronometroCardRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined' || subAba !== 'timer') {
+      setCronometroVisivel(false);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]) {
+          setCronometroVisivel(entries[0].isIntersecting);
+        }
+      },
+      { threshold: 0.15 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [subAba]);
   
   // Timer de contagem regressiva baseado nos minutos do Ciclo (geralmente 90, com sanitização total contra NaN)
   const rawTargetMinutos = currentSlot ? currentSlot.tempoMinutos : 90;
@@ -157,11 +366,22 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
   
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const debounceSyncRef = useRef<NodeJS.Timeout | null>(null);
+  const inicializarSessaoAulasRef = useRef<(duracaoInicial: number) => void>(() => {});
 
-  // Função auxiliar para disparar evento debounced de sincronização contínua com a nuvem
-  const triggerDebouncedSync = () => {
+  // Função auxiliar para disparar push instantâneo (<20ms via Hub Local) por escopo e sincronização debounced com o Supabase
+  const triggerDebouncedSync = (scope: 'gabarito' | 'timer' | 'ciclo' | 'full' = 'full') => {
+    window.dispatchEvent(
+      new CustomEvent('superestrategico_live_push', {
+        detail: { scope, isExplicitUserAction: true }
+      })
+    );
+
     if (debounceSyncRef.current) {
       clearTimeout(debounceSyncRef.current);
+      debounceSyncRef.current = null;
+    }
+    if (scope === 'timer' || scope === 'gabarito') {
+      return;
     }
     debounceSyncRef.current = setTimeout(() => {
       window.dispatchEvent(new Event('superestrategico_config_updated'));
@@ -172,6 +392,115 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
   const [aulaSelecionadaId, setAulaSelecionadaId] = useState<string>(() => {
     return localStorage.getItem('superestrategico_timer_aula_selecionada_id') || '';
   });
+  const [detalhesAulaAbertoMobile, setDetalhesAulaAbertoMobile] = useState<boolean>(false);
+
+  const handleSelecionarAulaAtiva = (novaAulaId: string) => {
+    if (!novaAulaId) return;
+    const prevAulaId = aulaSelecionadaId || aulasFocoIds[0] || '';
+    const baseGabarito = { ...gabaritoAulas };
+
+    // Garante que a aula anterior preserve suas marcações antes de trocar
+    if (prevAulaId && !baseGabarito[prevAulaId] && (acertosMarcados.length > 0 || errosMarcados.length > 0)) {
+      baseGabarito[prevAulaId] = { acertos: acertosMarcados, erros: errosMarcados };
+    }
+    // Inicializa a nova aula sem herdar acertos/erros de outra aula
+    if (!baseGabarito[novaAulaId]) {
+      baseGabarito[novaAulaId] = { acertos: [], erros: [] };
+    }
+
+    const nextAcertos = baseGabarito[novaAulaId].acertos || [];
+    const nextErros = baseGabarito[novaAulaId].erros || [];
+    const nextFoco = aulasFocoIds.includes(novaAulaId)
+      ? aulasFocoIds
+      : [novaAulaId, ...aulasFocoIds];
+
+    localStorage.setItem('superestrategico_timer_aula_selecionada_id', novaAulaId);
+    localStorage.setItem('superestrategico_timer_aulas_foco_ids', JSON.stringify(nextFoco));
+    localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', JSON.stringify(baseGabarito));
+    localStorage.setItem('superestrategico_timer_correct_list', JSON.stringify(nextAcertos));
+    localStorage.setItem('superestrategico_timer_wrong_list', JSON.stringify(nextErros));
+
+    setAulaSelecionadaId(novaAulaId);
+    setAulasFocoIds(nextFoco);
+    setGabaritoAulas(baseGabarito);
+    setAcertosMarcados(nextAcertos);
+    setErrosMarcados(nextErros);
+
+    triggerDebouncedSync('gabarito');
+  };
+
+  // Escutar sincronização remota em tempo real (vinda do outro dispositivo: MacBook <-> Smartphone)
+  useEffect(() => {
+    const handleRemoteSync = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const scope = detail?.scope;
+
+      // 1. Atualizar estados de gabarito e seleção de aula (exceto quando o escopo for exclusivamente 'timer')
+      if (scope !== 'timer') {
+        try {
+          const savedGab = localStorage.getItem('superestrategico_timer_gabarito_multi_aulas');
+          if (savedGab) setGabaritoAulas(JSON.parse(savedGab));
+        } catch {}
+
+        try {
+          const savedFocoIds = localStorage.getItem('superestrategico_timer_aulas_foco_ids');
+          if (savedFocoIds) setAulasFocoIds(JSON.parse(savedFocoIds));
+        } catch {}
+
+        const savedAulaId = localStorage.getItem('superestrategico_timer_aula_selecionada_id');
+        if (savedAulaId) setAulaSelecionadaId(savedAulaId);
+
+        try {
+          const savedCorrect = localStorage.getItem('superestrategico_timer_correct_list');
+          if (savedCorrect) setAcertosMarcados(JSON.parse(savedCorrect));
+        } catch {}
+
+        try {
+          const savedWrong = localStorage.getItem('superestrategico_timer_wrong_list');
+          if (savedWrong) setErrosMarcados(JSON.parse(savedWrong));
+        } catch {}
+
+        const savedLimite = localStorage.getItem('superestrategico_timer_limite_questoes');
+        if (savedLimite) {
+          const parsedLim = parseInt(savedLimite, 10);
+          if (!isNaN(parsedLim)) setLimiteQuestoes(parsedLim);
+        }
+      }
+
+      // 2. Atualizar cronômetro apenas quando o escopo não for exclusivamente 'gabarito'
+      if (scope !== 'gabarito') {
+        const savedRodando = localStorage.getItem('superestrategico_timer_rodando') === 'true';
+        const savedRegressivo = localStorage.getItem('superestrategico_timer_modo_regressivo') === 'true';
+        const anchorMs = parseInt(localStorage.getItem('superestrategico_timer_anchor_ms') || '0', 10);
+        const baseSec = parseInt(localStorage.getItem('superestrategico_timer_base_segundos') || '0', 10);
+
+        if (savedRodando && anchorMs > 0 && !isNaN(baseSec)) {
+          const elapsed = Math.max(0, Math.floor((Date.now() - anchorMs) / 1000));
+          const computed = savedRegressivo ? Math.max(0, baseSec - elapsed) : baseSec + elapsed;
+          setSegundos(computed);
+          localStorage.setItem('superestrategico_timer_segundos', computed.toString());
+        } else {
+          const savedSec = localStorage.getItem('superestrategico_timer_segundos');
+          if (savedSec !== null) {
+            const parsedSec = parseInt(savedSec, 10);
+            if (!isNaN(parsedSec)) setSegundos(parsedSec);
+          }
+        }
+
+        setRodando(savedRodando);
+        setModoRegressivo(savedRegressivo);
+
+        const savedTsInicio = localStorage.getItem('superestrategico_timer_timestamp_inicio');
+        setTimestampInicio(savedTsInicio ? parseInt(savedTsInicio, 10) : null);
+
+        setHoraInicio(localStorage.getItem('superestrategico_timer_hora_inicio'));
+        setHoraFim(localStorage.getItem('superestrategico_timer_hora_fim'));
+      }
+    };
+
+    window.addEventListener('superestrategico_remote_sync', handleRemoteSync);
+    return () => window.removeEventListener('superestrategico_remote_sync', handleRemoteSync);
+  }, []);
 
   // Form de Log de Estudos Multi-Aulas
   interface SessaoAulaFormItem {
@@ -186,13 +515,32 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     paginaParou?: number;
     paginasTotais?: number;
     observacoes?: string;
+    topicosConcluidosMap?: { [topicoId: string]: boolean };
+    topicosQuestoesMap?: Record<string, { acertos: number; erros: number; titulo?: string }>;
   }
 
   const [mostrarFormLog, setMostrarFormLog] = useState(false);
+
+  // Fechar modais com Escape
+  useEffect(() => {
+    if (!confirmDialog && !mostrarFormLog && !mostrarModalFoco) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (confirmDialog) {
+        setConfirmDialog(null);
+      } else if (mostrarFormLog) {
+        setMostrarFormLog(false);
+      } else if (mostrarModalFoco) {
+        setMostrarModalFoco(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmDialog, mostrarFormLog, mostrarModalFoco]);
   const [sessaoAulas, setSessaoAulas] = useState<SessaoAulaFormItem[]>([]);
   const [tempoMinutosCustom, setTempoMinutosCustom] = useState(targetMinutos);
 
-  // Inicializar sessaoAulas ao abrir o modal, transportando os gabaritos registrados no Foco Ativo
+  // Inicializar sessaoAulas ao abrir o modal, transportando os gabaritos e registradoras por tópico do Foco Ativo
   const inicializarSessaoAulas = (duracaoInicial: number) => {
     // Determinar quais aulas foram ativadas no modo foco
     const idsFoco = aulasFocoIds.filter(id => materiaAtiva?.aulas.some(a => a.id === id));
@@ -200,39 +548,67 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
       ? idsFoco 
       : [aulaSelecionadaId || materiaAtiva?.aulas[0]?.id || ''];
 
-    // Se temos mais de uma aula, dividir o tempo da sessão proporcionalmente
-    const minutosPorAula = Math.max(1, Math.round(duracaoInicial / aulasAlvoIds.length));
-    let minutosRestantes = duracaoInicial;
+    // Se temos mais de uma aula, dividir o tempo da sessão proporcionalmente garantindo soma exata === duracaoInicial (AUD-09)
+    const totalMinutosSessao = Math.max(0, Math.round(duracaoInicial));
+    const baseMinutos = Math.floor(totalMinutosSessao / aulasAlvoIds.length);
+    const restoMinutos = totalMinutosSessao % aulasAlvoIds.length;
 
     const itensCriados: SessaoAulaFormItem[] = aulasAlvoIds.map((idAula, index) => {
       const aulaObj = materiaAtiva?.aulas.find(a => a.id === idAula);
       const gab = gabaritoAulas[idAula];
+      const topicosGab = gab?.topicos || {};
       
-      // Se for a aula única e gabaritoAulas não tem registro, usa acertosMarcados/errosMarcados legados
-      const acertos = gab ? gab.acertos.length : (idAula === aulaSelecionadaId ? acertosMarcados.length : 0);
-      const erros = gab ? gab.erros.length : (idAula === aulaSelecionadaId ? errosMarcados.length : 0);
+      // Se for a aula única ou se idAula coincide com a seleção/única aula do lote, transporta gabarito/marcações
+      const ehAulaAlvoUnica = aulasAlvoIds.length === 1;
+      const acertos = gab ? gab.acertos.length : ((ehAulaAlvoUnica || idAula === aulaSelecionadaId) ? acertosMarcados.length : 0);
+      const erros = gab ? gab.erros.length : ((ehAulaAlvoUnica || idAula === aulaSelecionadaId) ? errosMarcados.length : 0);
       
-      // Alocação de minutos garantindo a soma exata
-      const duracaoAula = index === aulasAlvoIds.length - 1 ? minutosRestantes : minutosPorAula;
-      minutosRestantes = Math.max(0, minutosRestantes - duracaoAula);
+      // Alocação de minutos por divisão euclidiana garantindo que a soma seja exatamente totalMinutosSessao
+      const duracaoAula = baseMinutos + (index < restoMinutos ? 1 : 0);
+
+      // Mapa de conclusão e de questões por tópico da aula (Requisito 2 & 3)
+      const topicosConcluidosMap: { [topicoId: string]: boolean } = {};
+      const topicosQuestoesMap: Record<string, { acertos: number; erros: number; titulo?: string }> = {};
+      let todosTopicosConcluidos = false;
+      const temTopicosAula = Boolean(aulaObj?.topicos && aulaObj.topicos.length > 0);
+      if (temTopicosAula && aulaObj?.topicos) {
+        aulaObj.topicos.forEach(t => {
+          const entryTop = topicosGab[t.id];
+          const acTop = Math.max(0, Number(entryTop?.acertos) || 0);
+          const erTop = Math.max(0, Number(entryTop?.erros) || 0);
+          if (acTop > 0 || erTop > 0) {
+            topicosQuestoesMap[t.id] = { acertos: acTop, erros: erTop, titulo: t.titulo };
+          }
+          const temQuestoesTopico = (acTop + erTop) > 0;
+          const concluidoNaSessao = temQuestoesTopico
+            ? true
+            : (entryTop && entryTop.concluido !== undefined ? Boolean(entryTop.concluido) : Boolean(t.concluido));
+          topicosConcluidosMap[t.id] = concluidoNaSessao;
+        });
+        todosTopicosConcluidos = aulaObj.topicos.every(t => Boolean(topicosConcluidosMap[t.id]));
+      }
 
       return {
         id: `form_item_${Date.now()}_${index}`,
         aulaId: idAula,
-        duracaoMinutos: Math.max(1, duracaoAula),
+        duracaoMinutos: duracaoAula,
         questoesResolvidas: acertos + erros,
         questoesAcertadas: acertos,
         questoesErradas: erros,
         tipo: 'Teoria (PDF)',
-        concluida: aulaObj?.status === StatusAula.Concluido,
+        // Se a aula possui tópicos, só nasce marcada como 100% concluída se TODOS os tópicos estiverem concluídos!
+        concluida: temTopicosAula ? todosTopicosConcluidos : (aulaObj?.status === StatusAula.Concluido),
         paginaParou: aulaObj?.paginasLidas || undefined,
         paginasTotais: aulaObj?.paginasTotais || undefined,
-        observacoes: ''
+        observacoes: '',
+        topicosConcluidosMap,
+        topicosQuestoesMap: Object.keys(topicosQuestoesMap).length > 0 ? topicosQuestoesMap : undefined
       };
     });
 
     setSessaoAulas(itensCriados);
   };
+  inicializarSessaoAulasRef.current = inicializarSessaoAulas;
 
   const handleAdicionarAulaItem = () => {
     const aulasDisponiveis = materiaAtiva?.aulas || [];
@@ -241,6 +617,13 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     const proxima = aulasDisponiveis.find(a => !idsJaAdicionados.has(a.id)) || aulasDisponiveis[0];
     const novaAulaId = proxima ? proxima.id : '';
     const aulaObj = aulasDisponiveis.find(a => a.id === novaAulaId);
+
+    const topicosConcluidosMap: { [topicoId: string]: boolean } = {};
+    if (aulaObj?.topicos && aulaObj.topicos.length > 0) {
+      aulaObj.topicos.forEach(t => {
+        topicosConcluidosMap[t.id] = t.concluido ?? false;
+      });
+    }
 
     setSessaoAulas(prev => [
       ...prev,
@@ -255,7 +638,8 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
         concluida: aulaObj?.status === StatusAula.Concluido,
         paginaParou: aulaObj?.paginasLidas || undefined,
         paginasTotais: aulaObj?.paginasTotais || undefined,
-        observacoes: ''
+        observacoes: '',
+        topicosConcluidosMap
       }
     ]);
   };
@@ -270,15 +654,22 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
       if (item.id !== id) return item;
       const updated = { ...item, ...updates };
 
-      // Se mudou de aula, atualizar valores base de página
+      // Se mudou de aula, atualizar valores base de página e tópicos
       if (updates.aulaId && updates.aulaId !== item.aulaId) {
         const novaAulaObj = materiaAtiva?.aulas.find(a => a.id === updates.aulaId);
         updated.concluida = novaAulaObj?.status === StatusAula.Concluido;
         updated.paginaParou = novaAulaObj?.paginasLidas || undefined;
         updated.paginasTotais = novaAulaObj?.paginasTotais || undefined;
+        const newTopicosMap: { [topicoId: string]: boolean } = {};
+        if (novaAulaObj?.topicos && novaAulaObj.topicos.length > 0) {
+          novaAulaObj.topicos.forEach(t => {
+            newTopicosMap[t.id] = t.concluido ?? false;
+          });
+        }
+        updated.topicosConcluidosMap = newTopicosMap;
       }
 
-      // Se mudou questoesAcertadas ou questoesResolvidas, manter consistência de erros
+      // Se mudou questoesAcertadas, questoesErradas ou questoesResolvidas, manter consistência bidirecional
       if (updates.questoesResolvidas !== undefined) {
         const res = Math.max(0, updates.questoesResolvidas);
         updated.questoesResolvidas = res;
@@ -289,12 +680,13 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
       } else if (updates.questoesAcertadas !== undefined) {
         const ac = Math.max(0, updates.questoesAcertadas);
         updated.questoesAcertadas = ac;
-        if (ac > updated.questoesResolvidas) {
-          updated.questoesResolvidas = ac;
-          updated.questoesErradas = 0;
-        } else {
-          updated.questoesErradas = Math.max(0, updated.questoesResolvidas - ac);
-        }
+        // Total de questões passa a ser a soma de Acertos + Erros
+        updated.questoesResolvidas = ac + (updated.questoesErradas || 0);
+      } else if (updates.questoesErradas !== undefined) {
+        const er = Math.max(0, updates.questoesErradas);
+        updated.questoesErradas = er;
+        // Total de questões passa a ser a soma de Acertos + Erros
+        updated.questoesResolvidas = (updated.questoesAcertadas || 0) + er;
       }
 
       return updated;
@@ -324,19 +716,41 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
   useEffect(() => {
     if (materiaAtiva?.aulas && materiaAtiva.aulas.length > 0) {
       const savedAulaId = localStorage.getItem('superestrategico_timer_aula_selecionada_id');
-      const naoConcluida = materiaAtiva.aulas.find(a => a.status !== StatusAula.Concluido);
-      const fallbackId = naoConcluida ? naoConcluida.id : materiaAtiva.aulas[0].id;
-      const initialId = (savedAulaId && materiaAtiva.aulas.some(a => a.id === savedAulaId))
-        ? savedAulaId
-        : fallbackId;
+      
+      // Regra de Ouro: Aula é não-concluída se status !== Concluído OU se possuir tópicos e algum tópico estiver pendente
+      const ehAulaPendente = (a: Aula) => {
+        if (a.status !== StatusAula.Concluido) return true;
+        if (a.topicos && a.topicos.length > 0) {
+          return a.topicos.some(t => !t.concluido);
+        }
+        return false;
+      };
+
+      const savedAulaObj = savedAulaId ? materiaAtiva.aulas.find(a => a.id === savedAulaId) : undefined;
+      const savedAulaBelongsAndPending = Boolean(savedAulaObj && ehAulaPendente(savedAulaObj));
+
+      // Usa obterLinhaDoTempoAulas para priorizar estritamente a aula em andamento com tópicos pendentes (ex.: Aula 04 com 9/20 tópicos estudados e 11 restantes)
+      const tlAtiva = obterLinhaDoTempoAulas(materiaAtiva, historico);
+      const primeiraPendente = tlAtiva.aulaAtual || materiaAtiva.aulas.find(ehAulaPendente);
+      const fallbackId = primeiraPendente ? primeiraPendente.id : materiaAtiva.aulas[0].id;
+      const initialId = savedAulaBelongsAndPending && savedAulaId ? savedAulaId : fallbackId;
 
       setAulaSelecionadaId(prev => {
-        // Se já existe e pertence à matéria atual, manter
-        if (prev && materiaAtiva.aulas.some(a => a.id === prev)) return prev;
+        if (savedAulaBelongsAndPending && savedAulaId) return savedAulaId;
+        if (prev && materiaAtiva.aulas.some(a => a.id === prev && ehAulaPendente(a))) return prev;
         return initialId;
       });
       setAulasFocoIds(prev => {
-        // Filtrar IDs que pertençam à matéria ativa atual
+        try {
+          const savedFocoRaw = localStorage.getItem('superestrategico_timer_aulas_foco_ids');
+          if (savedFocoRaw) {
+            const parsed = JSON.parse(savedFocoRaw);
+            if (Array.isArray(parsed)) {
+              const savedPertencem = parsed.filter((id: string) => materiaAtiva.aulas.some(a => a.id === id));
+              if (savedPertencem.length > 0) return savedPertencem;
+            }
+          }
+        } catch {}
         const pertencem = prev.filter(id => materiaAtiva.aulas.some(a => a.id === id));
         if (pertencem.length > 0) return pertencem;
         return [initialId];
@@ -360,39 +774,60 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     localStorage.setItem('superestrategico_timer_aulas_foco_ids', JSON.stringify(aulasFocoIds));
   }, [aulasFocoIds]);
 
-  // Efeito do Cronômetro com Persistência Temporal Monotônica
+  // Efeito do Cronômetro com Âncora Monotônica (imune a throttling de segundo plano no Smartphone)
   useEffect(() => {
     if (rodando) {
       localStorage.setItem('superestrategico_timer_rodando', 'true');
+      if (!localStorage.getItem('superestrategico_timer_anchor_ms')) {
+        localStorage.setItem('superestrategico_timer_anchor_ms', Date.now().toString());
+      }
+      if (!localStorage.getItem('superestrategico_timer_base_segundos')) {
+        const curSec = parseInt(localStorage.getItem('superestrategico_timer_segundos') || '0', 10) || segundos;
+        localStorage.setItem('superestrategico_timer_base_segundos', curSec.toString());
+      }
+
       timerRef.current = setInterval(() => {
         const now = Date.now();
         localStorage.setItem('superestrategico_timer_timestamp_ultimo_tick', now.toString());
 
-        setSegundos(prev => {
-          let next;
+        const anchorMs = parseInt(localStorage.getItem('superestrategico_timer_anchor_ms') || '0', 10);
+        const baseSec = parseInt(localStorage.getItem('superestrategico_timer_base_segundos') || '0', 10);
+
+        if (anchorMs > 0 && !isNaN(baseSec)) {
+          const elapsedSec = Math.max(0, Math.floor((now - anchorMs) / 1000));
           if (modoRegressivo) {
-            if (prev <= 1) {
+            const remaining = Math.max(0, baseSec - elapsedSec);
+            if (remaining <= 0) {
               if (timerRef.current) {
                 clearInterval(timerRef.current);
                 timerRef.current = null;
               }
               setRodando(false);
               localStorage.setItem('superestrategico_timer_rodando', 'false');
-              inicializarSessaoAulas(targetMinutos);
+              localStorage.removeItem('superestrategico_timer_anchor_ms');
+              const resetSec = targetMinutos * 60;
+              setSegundos(resetSec);
+              localStorage.setItem('superestrategico_timer_segundos', resetSec.toString());
+              localStorage.setItem('superestrategico_timer_base_segundos', resetSec.toString());
+              triggerDebouncedSync('timer');
+              inicializarSessaoAulasRef.current(targetMinutos);
               setMostrarFormLog(true);
-              next = targetMinutos * 60;
             } else {
-              next = prev - 1;
+              setSegundos(remaining);
+              localStorage.setItem('superestrategico_timer_segundos', remaining.toString());
             }
           } else {
-            next = prev + 1;
+            const next = baseSec + elapsedSec;
+            setSegundos(next);
+            localStorage.setItem('superestrategico_timer_segundos', next.toString());
           }
-          localStorage.setItem('superestrategico_timer_segundos', next.toString());
-          return next;
-        });
-      }, 1000);
+        }
+      }, 250);
     } else {
-      localStorage.setItem('superestrategico_timer_rodando', 'false');
+      const activeTabId = localStorage.getItem('superestrategico_timer_active_tab_id');
+      if (!activeTabId || activeTabId === tabInstanceIdRef.current) {
+        localStorage.setItem('superestrategico_timer_rodando', 'false');
+      }
       if (timerRef.current) clearInterval(timerRef.current);
     }
 
@@ -420,7 +855,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     };
   }, [rodando, gabaritoAulas, acertosMarcados, errosMarcados]);
 
-  // Alternar rodar/pausa
+  // Alternar rodar/pausa com âncora monotônica
   const handleTogglePlay = () => {
     const nextRodando = !rodando;
     setRodando(nextRodando);
@@ -429,7 +864,23 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     const timeStr = new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' });
     const nowMs = Date.now();
 
+    localStorage.setItem('superestrategico_timer_segundos', segundos.toString());
+    localStorage.setItem('superestrategico_timer_base_segundos', segundos.toString());
+    localStorage.setItem('superestrategico_timer_timestamp_ultimo_tick', nowMs.toString());
+
     if (nextRodando) {
+      localStorage.setItem('superestrategico_timer_active_tab_id', tabInstanceIdRef.current);
+      setAvisoMultiAba(false);
+      try {
+        if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+          const bc = new BroadcastChannel('superestrategico_timer_lock');
+          bc.postMessage({ type: 'TIMER_STARTED', senderId: tabInstanceIdRef.current });
+          bc.close();
+        }
+      } catch {
+        // ignore
+      }
+      localStorage.setItem('superestrategico_timer_anchor_ms', nowMs.toString());
       if (!horaInicio) {
         setHoraInicio(timeStr);
         localStorage.setItem('superestrategico_timer_hora_inicio', timeStr);
@@ -438,28 +889,40 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
         setTimestampInicio(nowMs);
         localStorage.setItem('superestrategico_timer_timestamp_inicio', nowMs.toString());
       }
-      localStorage.setItem('superestrategico_timer_timestamp_ultimo_tick', nowMs.toString());
       setHoraFim(null);
       localStorage.removeItem('superestrategico_timer_hora_fim');
     } else {
+      try {
+        if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+          const bc = new BroadcastChannel('superestrategico_timer_lock');
+          bc.postMessage({ type: 'TIMER_PAUSED', senderId: tabInstanceIdRef.current });
+          bc.close();
+        }
+      } catch {
+        // ignore
+      }
+      localStorage.removeItem('superestrategico_timer_anchor_ms');
       setHoraFim(timeStr);
       localStorage.setItem('superestrategico_timer_hora_fim', timeStr);
-      localStorage.setItem('superestrategico_timer_timestamp_ultimo_tick', nowMs.toString());
     }
 
-    triggerDebouncedSync();
+    triggerDebouncedSync('timer');
   };
 
-  // Resetar cronômetro
-  const handleResetCronometro = () => {
+  const executarResetCronometro = () => {
     setRodando(false);
     localStorage.setItem('superestrategico_timer_rodando', 'false');
+    localStorage.removeItem('superestrategico_timer_anchor_ms');
+    localStorage.removeItem('superestrategico_timer_active_tab_id');
     if (modoRegressivo) {
-      setSegundos(targetMinutos * 60);
-      localStorage.setItem('superestrategico_timer_segundos', (targetMinutos * 60).toString());
+      const targetSec = targetMinutos * 60;
+      setSegundos(targetSec);
+      localStorage.setItem('superestrategico_timer_segundos', targetSec.toString());
+      localStorage.setItem('superestrategico_timer_base_segundos', targetSec.toString());
     } else {
       setSegundos(0);
       localStorage.setItem('superestrategico_timer_segundos', '0');
+      localStorage.setItem('superestrategico_timer_base_segundos', '0');
     }
 
     setHoraInicio(null);
@@ -469,50 +932,72 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     setAcertosMarcados([]);
     setErrosMarcados([]);
     setGabaritoAulas({});
-    setAulasFocoIds([]);
+    const initialAula = aulaSelecionadaId || materiaAtiva?.aulas?.[0]?.id || '';
+    setAulasFocoIds(initialAula ? [initialAula] : []);
 
     localStorage.removeItem('superestrategico_timer_hora_inicio');
     localStorage.removeItem('superestrategico_timer_hora_fim');
     localStorage.removeItem('superestrategico_timer_timestamp_inicio');
     localStorage.removeItem('superestrategico_timer_timestamp_ultimo_tick');
-    localStorage.removeItem('superestrategico_timer_correct_list');
-    localStorage.removeItem('superestrategico_timer_wrong_list');
-    localStorage.removeItem('superestrategico_timer_gabarito_multi_aulas');
-    localStorage.removeItem('superestrategico_timer_aulas_foco_ids');
+    localStorage.setItem('superestrategico_timer_correct_list', '[]');
+    localStorage.setItem('superestrategico_timer_wrong_list', '[]');
+    localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', '{}');
+    localStorage.setItem('superestrategico_timer_aulas_foco_ids', JSON.stringify(initialAula ? [initialAula] : []));
 
-    triggerDebouncedSync();
+    triggerDebouncedSync('timer');
+    triggerDebouncedSync('full');
+  };
+
+  // Resetar cronômetro com salvaguarda contra descarte acidental (ACH-F4-02)
+  const handleResetCronometro = () => {
+    const temDadosSessao = rodando || segundos > 0 || acertosMarcados.length > 0 || errosMarcados.length > 0 || Object.values(gabaritoAulas).some((g: any) => (g?.acertos?.length || 0) > 0 || (g?.erros?.length || 0) > 0);
+    if (temDadosSessao) {
+      setConfirmDialog({
+        title: 'Zerar cronômetro e gabarito?',
+        message: 'Existe uma sessão com tempo ou gabarito em andamento. Deseja realmente zerar o cronômetro e descartar as questões desta sessão?',
+        confirmLabel: 'Zerar Sessão',
+        tone: 'danger',
+        onConfirm: executarResetCronometro,
+      });
+      return;
+    }
+    executarResetCronometro();
   };
 
   // Alternar entre contar tempo (Progressivo) ou Cronômetro Alvo do Ciclo (Regressivo)
   const handleToggleTimerMode = (regressivo: boolean) => {
     setRodando(false);
     localStorage.setItem('superestrategico_timer_rodando', 'false');
+    localStorage.removeItem('superestrategico_timer_anchor_ms');
+    localStorage.removeItem('superestrategico_timer_active_tab_id');
     setModoRegressivo(regressivo);
     localStorage.setItem('superestrategico_timer_modo_regressivo', regressivo.toString());
     if (regressivo) {
-      setSegundos(targetMinutos * 60);
-      localStorage.setItem('superestrategico_timer_segundos', (targetMinutos * 60).toString());
+      const targetSec = targetMinutos * 60;
+      setSegundos(targetSec);
+      localStorage.setItem('superestrategico_timer_segundos', targetSec.toString());
+      localStorage.setItem('superestrategico_timer_base_segundos', targetSec.toString());
     } else {
       setSegundos(0);
       localStorage.setItem('superestrategico_timer_segundos', '0');
+      localStorage.setItem('superestrategico_timer_base_segundos', '0');
     }
-    triggerDebouncedSync();
+    triggerDebouncedSync('timer');
   };
 
-  // Avançar o ciclo
-  const handleProximoItemCiclo = () => {
-    const proximoIndice = (ciclo.itemAtualIndice + 1) % ciclo.itens.length;
-    onSalvarCiclo({
-      ...ciclo,
-      itemAtualIndice: proximoIndice
-    });
-    setRodando(false);
-    localStorage.setItem('superestrategico_timer_rodando', 'false');
-    setSegundos(0);
-    localStorage.setItem('superestrategico_timer_segundos', '0');
-    setModoRegressivo(false);
-    localStorage.setItem('superestrategico_timer_modo_regressivo', 'false');
+  const executarSelecionarItemCiclo = (normalizedIdx: number, aulaIdForcada?: string) => {
+    const itensBase = cicloSeguro.itens;
+    if (!itensBase || itensBase.length === 0) return;
 
+    const novoSlot = itensBase[normalizedIdx] || itensBase[0];
+    const novaMateria = materias.find(m => m.id === novoSlot?.materiaId) || materias[0];
+    const tlNovaMateria = novaMateria ? obterLinhaDoTempoAulas(novaMateria, historico) : null;
+    const naoConcluida = tlNovaMateria?.aulaAtual || novaMateria?.aulas?.find(a => a.status !== StatusAula.Concluido || (a.topicos && a.topicos.length > 0 && a.topicos.some(t => !t.concluido)));
+    const novaAulaPadraoId = aulaIdForcada || (naoConcluida ? naoConcluida.id : (novaMateria?.aulas?.[0]?.id || ''));
+
+    setRodando(false);
+    setSegundos(0);
+    setModoRegressivo(false);
     setHoraInicio(null);
     setHoraFim(null);
     setTimestampInicio(null);
@@ -520,53 +1005,79 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     setAcertosMarcados([]);
     setErrosMarcados([]);
     setGabaritoAulas({});
-    setAulasFocoIds([]);
+    setAulaSelecionadaId(novaAulaPadraoId);
+    setAulasFocoIds(novaAulaPadraoId ? [novaAulaPadraoId] : []);
+
+    localStorage.setItem('superestrategico_timer_rodando', 'false');
+    localStorage.setItem('superestrategico_timer_segundos', '0');
+    localStorage.setItem('superestrategico_timer_base_segundos', '0');
+    localStorage.removeItem('superestrategico_timer_anchor_ms');
+    localStorage.setItem('superestrategico_timer_modo_regressivo', 'false');
     localStorage.removeItem('superestrategico_timer_hora_inicio');
     localStorage.removeItem('superestrategico_timer_hora_fim');
     localStorage.removeItem('superestrategico_timer_timestamp_inicio');
     localStorage.removeItem('superestrategico_timer_timestamp_ultimo_tick');
-    localStorage.removeItem('superestrategico_timer_correct_list');
-    localStorage.removeItem('superestrategico_timer_wrong_list');
-    localStorage.removeItem('superestrategico_timer_gabarito_multi_aulas');
-    localStorage.removeItem('superestrategico_timer_aulas_foco_ids');
-    localStorage.removeItem('superestrategico_timer_aula_selecionada_id');
+    localStorage.setItem('superestrategico_timer_correct_list', '[]');
+    localStorage.setItem('superestrategico_timer_wrong_list', '[]');
+    localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', '{}');
+    localStorage.setItem('superestrategico_timer_aula_selecionada_id', novaAulaPadraoId);
+    localStorage.setItem('superestrategico_timer_aulas_foco_ids', JSON.stringify(novaAulaPadraoId ? [novaAulaPadraoId] : []));
 
-    triggerDebouncedSync();
+    onSalvarCiclo({
+      ...cicloSeguro,
+      itemAtualIndice: normalizedIdx
+    });
+
+    triggerDebouncedSync('ciclo');
+  };
+
+  // Selecionar item do ciclo atomicamente com confirmação não-bloqueante (ACH-F4-01)
+  const handleSelecionarItemCiclo = (novoIndice: number, aulaIdForcada?: string, ignorarConfirmacao: boolean = false) => {
+    const itensBase = cicloSeguro.itens;
+    if (!itensBase || itensBase.length === 0) return;
+    const normalizedIdx = ((novoIndice % itensBase.length) + itensBase.length) % itensBase.length;
+
+    const temSessaoAtiva = rodando || segundos > 0 || acertosMarcados.length > 0 || errosMarcados.length > 0 || Object.values(gabaritoAulas).some((g: any) => (g?.acertos?.length || 0) > 0 || (g?.erros?.length || 0) > 0);
+    if (!ignorarConfirmacao && temSessaoAtiva) {
+      setConfirmDialog({
+        title: 'Trocar de matéria no ciclo?',
+        message: 'Existe uma sessão de estudo ativa com tempo ou gabarito em andamento. Deseja descartar esta sessão para mudar de matéria?',
+        confirmLabel: 'Trocar e Descartar',
+        tone: 'warning',
+        onConfirm: () => executarSelecionarItemCiclo(normalizedIdx, aulaIdForcada),
+      });
+      return;
+    }
+
+    executarSelecionarItemCiclo(normalizedIdx, aulaIdForcada);
+  };
+
+  // Iniciar foco diretamente em uma matéria e aula específica (usado na Linha do Tempo e Histórico dos Ciclos)
+  const handleIniciarFocoMateriaAula = (materiaId: string, aulaId?: string) => {
+    const idx = cicloSeguro.itens.findIndex(item => item.materiaId === materiaId);
+    if (idx !== -1) {
+      handleSelecionarItemCiclo(idx, aulaId);
+    }
+    setSubAba('timer');
+  };
+
+  // Sincronizar a ordem e as durações do Ciclo com o Cronograma Semanal (/cronograma) de hoje
+  const handleSincronizarComCronograma = () => {
+    const cicloAlinhado = ajustarEMesclarCiclo(cicloSeguro, materias, undefined, true);
+    onSalvarCiclo(cicloAlinhado);
+    setPlanejamentoTick(t => t + 1);
+    triggerDebouncedSync('ciclo');
+  };
+
+  // Avançar o ciclo
+  const handleProximoItemCiclo = (ignorarConfirmacao: boolean = false) => {
+    handleSelecionarItemCiclo((cicloSeguro.itemAtualIndice + 1) % cicloSeguro.itens.length, undefined, ignorarConfirmacao);
   };
 
   // Voltar o ciclo
   const handleAnteriorItemCiclo = () => {
-    const proximoIndice = ciclo.itemAtualIndice === 0 ? ciclo.itens.length - 1 : ciclo.itemAtualIndice - 1;
-    onSalvarCiclo({
-      ...ciclo,
-      itemAtualIndice: proximoIndice
-    });
-    setRodando(false);
-    localStorage.setItem('superestrategico_timer_rodando', 'false');
-    setSegundos(0);
-    localStorage.setItem('superestrategico_timer_segundos', '0');
-    setModoRegressivo(false);
-    localStorage.setItem('superestrategico_timer_modo_regressivo', 'false');
-
-    setHoraInicio(null);
-    setHoraFim(null);
-    setTimestampInicio(null);
-    setTimestampRetorno(null);
-    setAcertosMarcados([]);
-    setErrosMarcados([]);
-    setGabaritoAulas({});
-    setAulasFocoIds([]);
-    localStorage.removeItem('superestrategico_timer_hora_inicio');
-    localStorage.removeItem('superestrategico_timer_hora_fim');
-    localStorage.removeItem('superestrategico_timer_timestamp_inicio');
-    localStorage.removeItem('superestrategico_timer_timestamp_ultimo_tick');
-    localStorage.removeItem('superestrategico_timer_correct_list');
-    localStorage.removeItem('superestrategico_timer_wrong_list');
-    localStorage.removeItem('superestrategico_timer_gabarito_multi_aulas');
-    localStorage.removeItem('superestrategico_timer_aulas_foco_ids');
-    localStorage.removeItem('superestrategico_timer_aula_selecionada_id');
-
-    triggerDebouncedSync();
+    const proximoIndice = cicloSeguro.itemAtualIndice === 0 ? cicloSeguro.itens.length - 1 : cicloSeguro.itemAtualIndice - 1;
+    handleSelecionarItemCiclo(proximoIndice);
   };
 
   // Formatar Segundos para HH:MM:SS
@@ -579,14 +1090,16 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
   };
 
-  const handleConcluirSessaoEstudo = () => {
-    const minutosRealizados = modoRegressivo 
-      ? Math.round((targetMinutos * 60 - segundos) / 60)
-      : Math.round(segundos / 60);
-
-    const duracaoFinal = minutosRealizados > 0 ? minutosRealizados : targetMinutos;
+  const abrirModalConclusaoSessao = (segundosRealizados: number) => {
+    const minutosRealizados = Math.round(segundosRealizados / 60);
+    const duracaoFinal = Math.max(1, minutosRealizados);
     setTempoMinutosCustom(duracaoFinal);
     setRodando(false);
+    localStorage.setItem('superestrategico_timer_rodando', 'false');
+    localStorage.removeItem('superestrategico_timer_anchor_ms');
+    localStorage.removeItem('superestrategico_timer_active_tab_id');
+    localStorage.setItem('superestrategico_timer_segundos', segundos.toString());
+    localStorage.setItem('superestrategico_timer_base_segundos', segundos.toString());
 
     if (!horaFim) {
       const timeStr = new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' });
@@ -594,51 +1107,139 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
       localStorage.setItem('superestrategico_timer_hora_fim', timeStr);
     }
 
+    triggerDebouncedSync('timer');
     inicializarSessaoAulas(duracaoFinal);
     setMostrarFormLog(true);
+  };
+
+  const handleConcluirSessaoEstudo = () => {
+    const segundosRealizados = modoRegressivo 
+      ? Math.max(0, targetMinutos * 60 - segundos)
+      : Math.max(0, segundos);
+
+    // NOTA DE AUDITORIA (ACH-19): Se a sessão teve menos de 15 segundos, alertar o usuário para evitar sessões fantasmas
+    if (segundosRealizados < 15) {
+      setConfirmDialog({
+        title: 'Sessão muito curta (< 15s)',
+        message: 'A sessão teve menos de 15 segundos. Deseja realmente salvar este registro de estudo?',
+        confirmLabel: 'Continuar e Salvar',
+        tone: 'warning',
+        onConfirm: () => abrirModalConclusaoSessao(segundosRealizados),
+      });
+      return;
+    }
+
+    abrirModalConclusaoSessao(segundosRealizados);
   };
 
   const handleSubmitSessao = (e: React.FormEvent) => {
     e.preventDefault();
 
     if (sessaoAulas.length === 0) {
-      alert("Por favor, adicione pelo menos uma aula à sessão de estudos.");
+      setToastMsg({ type: 'error', text: 'Por favor, adicione pelo menos uma aula à sessão de estudos.' });
       return;
     }
 
     const isoDate = new Date().toISOString();
     const batchPayload: LogSessaoBatchItem[] = sessaoAulas.map(item => {
-      let progressoPct = item.concluida ? 100 : undefined;
-      if (!item.concluida && item.paginasTotais && item.paginasTotais > 0 && item.paginaParou !== undefined) {
-        progressoPct = Math.min(100, Math.round((item.paginaParou / item.paginasTotais) * 100));
+      const aulaOriginal = materiaAtiva?.aulas.find(a => a.id === item.aulaId);
+
+      // Atualizar lista de tópicos da aula se houver mapa de conclusão
+      let topicosAtualizados: TopicoAula[] | undefined = undefined;
+      let qtdTopicosConcluidos = 0;
+      let totalTopicos = 0;
+
+      if (aulaOriginal?.topicos && aulaOriginal.topicos.length > 0) {
+        totalTopicos = aulaOriginal.topicos.length;
+        topicosAtualizados = aulaOriginal.topicos.map(t => {
+          const qTop = item.topicosQuestoesMap?.[t.id];
+          const temQuestoesNoTopico = ((qTop?.acertos || 0) + (qTop?.erros || 0)) > 0;
+          const novoConcluido = Boolean(item.concluida)
+            || temQuestoesNoTopico
+            || (item.topicosConcluidosMap && t.id in item.topicosConcluidosMap
+              ? Boolean(item.topicosConcluidosMap[t.id])
+              : Boolean(t.concluido));
+          if (novoConcluido) qtdTopicosConcluidos++;
+          return {
+            ...t,
+            concluido: novoConcluido
+          };
+        });
       }
 
-      const statusAulaFinal: StatusAula = item.concluida 
+      // Se a aula possui tópicos: ela SÓ é 100% concluída se todos os tópicos estiverem concluídos
+      const todosTopicosFeitos = totalTopicos > 0 ? (qtdTopicosConcluidos >= totalTopicos) : item.concluida;
+      const aulaConcluidaEfetiva = totalTopicos > 0 ? todosTopicosFeitos : item.concluida;
+
+      let progressoPct = aulaConcluidaEfetiva ? 100 : undefined;
+      if (!aulaConcluidaEfetiva) {
+        if (totalTopicos > 0) {
+          progressoPct = Math.round((qtdTopicosConcluidos / totalTopicos) * 100);
+        } else if (item.paginasTotais && item.paginasTotais > 0 && item.paginaParou !== undefined) {
+          progressoPct = Math.min(100, Math.round((item.paginaParou / item.paginasTotais) * 100));
+        }
+      }
+
+      const statusAulaFinal: StatusAula = aulaConcluidaEfetiva 
         ? StatusAula.Concluido 
-        : (item.tipo === 'Teoria (PDF)' ? StatusAula.LendoPDF : (item.tipo === 'Vídeo' ? StatusAula.AssistindoVideo : StatusAula.NaoIniciado));
+        : (item.tipo === 'Teoria (PDF)' 
+            ? StatusAula.LendoPDF 
+            : (item.tipo === 'Vídeo' 
+                ? StatusAula.AssistindoVideo 
+                : (item.tipo === 'Revisão' || item.tipo === 'Flashcards' 
+                    ? StatusAula.Revisando 
+                    : (aulaOriginal?.status && aulaOriginal.status !== StatusAula.NaoIniciado ? aulaOriginal.status : StatusAula.LendoPDF))));
+
+      // Propagação Automática por Tópico e Acúmulo Multiciclos (ACH-02 / ACH-F15-02)
+      let effectiveTopicosQuestoesMap = item.topicosQuestoesMap;
+      if (
+        (!effectiveTopicosQuestoesMap || Object.keys(effectiveTopicosQuestoesMap).length === 0) &&
+        aulaOriginal?.topicos &&
+        aulaOriginal.topicos.length > 0 &&
+        (item.questoesResolvidas || 0) > 0
+      ) {
+        const topicoConcluidoId = item.topicosConcluidosMap
+          ? Object.keys(item.topicosConcluidosMap).find(tId => item.topicosConcluidosMap![tId])
+          : undefined;
+        const topicoAlvo = (topicoConcluidoId ? aulaOriginal.topicos.find(t => t.id === topicoConcluidoId) : undefined)
+          || aulaOriginal.topicos.find(t => !t.concluido)
+          || aulaOriginal.topicos[0];
+
+        if (topicoAlvo) {
+          effectiveTopicosQuestoesMap = {
+            [topicoAlvo.id]: {
+              acertos: item.questoesAcertadas || 0,
+              erros: item.questoesErradas || 0,
+              titulo: topicoAlvo.titulo
+            }
+          };
+        }
+      }
 
       return {
         log: {
           data: isoDate,
           materiaId: materiaAtiva.id,
           aulaId: item.aulaId,
-          duracaoMinutos: Math.max(1, item.duracaoMinutos || 0),
+          duracaoMinutos: Math.max(0, item.duracaoMinutos ?? 0),
           questoesResolvidas: item.questoesResolvidas || 0,
           questoesAcertadas: item.questoesAcertadas || 0,
           questoesErradas: item.questoesErradas || 0,
           tipo: item.tipo,
           comentarios: item.observacoes ? item.observacoes : undefined,
-          paginaParou: item.concluida ? (item.paginasTotais || item.paginaParou) : item.paginaParou,
+          paginaParou: aulaConcluidaEfetiva ? (item.paginasTotais || item.paginaParou) : item.paginaParou,
           paginasTotais: item.paginasTotais,
-          progressoPercentual: progressoPct
+          progressoPercentual: progressoPct,
+          topicosQuestoes: effectiveTopicosQuestoesMap
         },
         aulaUpdate: {
           materiaId: materiaAtiva.id,
           aulaId: item.aulaId,
           status: statusAulaFinal,
-          paginasLidas: item.concluida ? (item.paginasTotais || item.paginaParou) : item.paginaParou,
+          paginasLidas: aulaConcluidaEfetiva ? (item.paginasTotais || item.paginaParou) : item.paginaParou,
           paginasTotais: item.paginasTotais,
-          progressoPercentual: progressoPct
+          progressoPercentual: progressoPct,
+          topicos: topicosAtualizados
         }
       };
     });
@@ -661,6 +1262,8 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     setMostrarModalFoco(false);
 
     localStorage.removeItem('superestrategico_timer_segundos');
+    localStorage.removeItem('superestrategico_timer_base_segundos');
+    localStorage.removeItem('superestrategico_timer_anchor_ms');
     localStorage.removeItem('superestrategico_timer_rodando');
     localStorage.removeItem('superestrategico_timer_timestamp_inicio');
     localStorage.removeItem('superestrategico_timer_timestamp_ultimo_tick');
@@ -673,11 +1276,15 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     localStorage.removeItem('superestrategico_timer_aula_selecionada_id');
     localStorage.removeItem('superestrategico_timer_modal_open');
 
-    alert(`Excelente! Sessão de estudos (${batchPayload.length} aula${batchPayload.length > 1 ? 's' : ''}) salva e vinculada ao material Estratégia TCU. O ciclo sugere avançar de matéria!`);
-    handleProximoItemCiclo();
+    setToastMsg({
+      type: 'success',
+      text: `Sessão (${batchPayload.length} aula${batchPayload.length > 1 ? 's' : ''}) salva e vinculada ao material Estratégia TCU.`,
+    });
+    handleProximoItemCiclo(true);
+    triggerDebouncedSync('full');
   };
 
-  // Funções para controle do grid gabarito (Multi-Aulas e Aula Única)
+  // Funções para controle do grid gabarito e registradoras por tópico (Multi-Aulas e Aula Única)
   const aulaGabaritoAtivaId = aulaSelecionadaId || (aulasFocoIds[0] || materiaAtiva?.aulas[0]?.id || '');
 
   // Obter acertos da aula ativa
@@ -696,170 +1303,630 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
     return errosMarcados;
   }, [gabaritoAulas, aulaGabaritoAtivaId, errosMarcados]);
 
-  const handleToggleAcerto = (numeroQuestao: number) => {
-    const idAlvo = aulaGabaritoAtivaId;
-    setGabaritoAulas(prev => {
-      const atual = prev[idAlvo] || {
-        acertos: acertosMarcados,
-        erros: errosMarcados
-      };
-      let novosAcertos: number[];
-      if (atual.acertos.includes(numeroQuestao)) {
-        novosAcertos = atual.acertos.filter(n => n !== numeroQuestao);
-      } else {
-        novosAcertos = [...atual.acertos, numeroQuestao];
-      }
-      const updated = {
-        ...prev,
-        [idAlvo]: {
-          ...atual,
-          acertos: novosAcertos
+  // Atualização granular de Questões Certas / Erradas / Conclusão por Tópico da Aula Ativa (Requisito 3 / 3.1)
+  const handleAtualizarTopicoGabarito = (
+    topicoId: string,
+    updates: { acertos?: number; erros?: number; concluido?: boolean },
+    aulaIdOpcional?: string
+  ) => {
+    const idAlvo = aulaIdOpcional || aulaGabaritoAtivaId;
+    if (!idAlvo || !topicoId) return;
+
+    const aulaObj = materiaAtiva?.aulas?.find(a => a.id === idAlvo);
+    const atual = gabaritoAulas[idAlvo] || {
+      acertos: acertosMarcados,
+      erros: errosMarcados,
+      topicos: {}
+    };
+
+    const mapTopicos: Record<string, { acertos: number; erros: number; concluido?: boolean }> = {
+      ...(atual.topicos || {})
+    };
+
+    if (aulaObj?.topicos && aulaObj.topicos.length > 0) {
+      aulaObj.topicos.forEach(t => {
+        if (!mapTopicos[t.id]) {
+          mapTopicos[t.id] = {
+            acertos: 0,
+            erros: 0,
+            concluido: Boolean(t.concluido)
+          };
         }
-      };
-      return updated;
-    });
+      });
+    }
 
-    // Manter sincronizado se for a aula principal
-    setAcertosMarcados(prev => {
-      let next;
-      if (prev.includes(numeroQuestao)) {
-        next = prev.filter(n => n !== numeroQuestao);
-      } else {
-        next = [...prev, numeroQuestao];
+    const prevTop = mapTopicos[topicoId] || { acertos: 0, erros: 0, concluido: false };
+    const nextAc = updates.acertos !== undefined ? Math.max(0, Math.floor(Number(updates.acertos) || 0)) : prevTop.acertos;
+    const nextEr = updates.erros !== undefined ? Math.max(0, Math.floor(Number(updates.erros) || 0)) : prevTop.erros;
+    const nextConcl = updates.concluido !== undefined
+      ? Boolean(updates.concluido)
+      : ((nextAc + nextEr) > 0 ? true : Boolean(prevTop.concluido));
+
+    mapTopicos[topicoId] = {
+      acertos: nextAc,
+      erros: nextEr,
+      concluido: nextConcl
+    };
+
+    const somaAcAula = Object.values(mapTopicos).reduce((acc, v) => acc + Math.max(0, Number(v?.acertos) || 0), 0);
+    const somaErAula = Object.values(mapTopicos).reduce((acc, v) => acc + Math.max(0, Number(v?.erros) || 0), 0);
+
+    const novosAcertos = Array.from({ length: somaAcAula }, (_, i) => i + 1);
+    const novosErros = Array.from({ length: somaErAula }, (_, i) => i + 1);
+
+    const updatedGabarito = {
+      ...gabaritoAulas,
+      [idAlvo]: {
+        acertos: novosAcertos,
+        erros: novosErros,
+        topicos: mapTopicos
       }
-      localStorage.setItem('superestrategico_timer_correct_list', JSON.stringify(next));
-      return next;
-    });
+    };
 
-    triggerDebouncedSync();
+    localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', JSON.stringify(updatedGabarito));
+    localStorage.setItem('superestrategico_timer_correct_list', JSON.stringify(novosAcertos));
+    localStorage.setItem('superestrategico_timer_wrong_list', JSON.stringify(novosErros));
+
+    setGabaritoAulas(updatedGabarito);
+    setAcertosMarcados(novosAcertos);
+    setErrosMarcados(novosErros);
+
+    triggerDebouncedSync('gabarito');
   };
 
-  const handleToggleErro = (numeroQuestao: number) => {
+  // Definição quantitativa de Acertos (100% isolado de Erros - com suporte a input editável direto)
+  const handleSetQtdAcertos = (qtd: number, isDirectInput: boolean = false) => {
     const idAlvo = aulaGabaritoAtivaId;
-    setGabaritoAulas(prev => {
-      const atual = prev[idAlvo] || {
-        acertos: acertosMarcados,
-        erros: errosMarcados
-      };
-      let novosErros: number[];
-      if (atual.erros.includes(numeroQuestao)) {
-        novosErros = atual.erros.filter(n => n !== numeroQuestao);
-      } else {
-        novosErros = [...atual.erros, numeroQuestao];
-      }
-      const updated = {
-        ...prev,
-        [idAlvo]: {
-          ...atual,
-          erros: novosErros
-        }
-      };
-      return updated;
-    });
+    const atual = gabaritoAulas[idAlvo] || {
+      acertos: acertosMarcados,
+      erros: errosMarcados,
+      topicos: {}
+    };
+    
+    const safeQtd = Math.max(0, Math.floor(Number(qtd) || 0));
+    const novaQtd = isDirectInput ? safeQtd : ((atual.acertos.length === safeQtd) ? Math.max(0, safeQtd - 1) : safeQtd);
+    const novosAcertos = Array.from({ length: novaQtd }, (_, i) => i + 1);
 
-    // Manter sincronizado se for a aula principal
-    setErrosMarcados(prev => {
-      let next;
-      if (prev.includes(numeroQuestao)) {
-        next = prev.filter(n => n !== numeroQuestao);
-      } else {
-        next = [...prev, numeroQuestao];
+    const updatedGabarito = {
+      ...gabaritoAulas,
+      [idAlvo]: {
+        acertos: novosAcertos,
+        erros: atual.erros, // PRESERVA ERROS INTACTOS
+        topicos: atual.topicos
       }
-      localStorage.setItem('superestrategico_timer_wrong_list', JSON.stringify(next));
-      return next;
-    });
+    };
 
-    triggerDebouncedSync();
+    localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', JSON.stringify(updatedGabarito));
+    localStorage.setItem('superestrategico_timer_correct_list', JSON.stringify(novosAcertos));
+
+    setGabaritoAulas(updatedGabarito);
+    setAcertosMarcados(novosAcertos);
+
+    triggerDebouncedSync('gabarito');
   };
+
+  // Definição quantitativa de Erros (100% isolado de Acertos - com suporte a input editável direto)
+  const handleSetQtdErros = (qtd: number, isDirectInput: boolean = false) => {
+    const idAlvo = aulaGabaritoAtivaId;
+    const atual = gabaritoAulas[idAlvo] || {
+      acertos: acertosMarcados,
+      erros: errosMarcados,
+      topicos: {}
+    };
+    
+    const safeQtd = Math.max(0, Math.floor(Number(qtd) || 0));
+    const novaQtd = isDirectInput ? safeQtd : ((atual.erros.length === safeQtd) ? Math.max(0, safeQtd - 1) : safeQtd);
+    const novosErros = Array.from({ length: novaQtd }, (_, i) => i + 1);
+
+    const updatedGabarito = {
+      ...gabaritoAulas,
+      [idAlvo]: {
+        acertos: atual.acertos, // PRESERVA ACERTOS INTACTOS
+        erros: novosErros,
+        topicos: atual.topicos
+      }
+    };
+
+    localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', JSON.stringify(updatedGabarito));
+    localStorage.setItem('superestrategico_timer_wrong_list', JSON.stringify(novosErros));
+
+    setGabaritoAulas(updatedGabarito);
+    setErrosMarcados(novosErros);
+
+    triggerDebouncedSync('gabarito');
+  };
+
+  const handleToggleAcerto = (numeroQuestao: number) => handleSetQtdAcertos(numeroQuestao);
+  const handleToggleErro = (numeroQuestao: number) => handleSetQtdErros(numeroQuestao);
 
   const handleAdicionarAulaAoFoco = (idParaAdicionar: string) => {
     if (!idParaAdicionar) return;
-    if (!aulasFocoIds.includes(idParaAdicionar)) {
-      setAulasFocoIds(prev => [...prev, idParaAdicionar]);
+    const prevAulaId = aulaSelecionadaId || aulasFocoIds[0] || '';
+    const baseGabarito = { ...gabaritoAulas };
+    if (prevAulaId && !baseGabarito[prevAulaId] && (acertosMarcados.length > 0 || errosMarcados.length > 0)) {
+      baseGabarito[prevAulaId] = { acertos: acertosMarcados, erros: errosMarcados };
     }
-    // Inicializar gabarito da nova aula se ainda não existir
-    setGabaritoAulas(prev => {
-      if (prev[idParaAdicionar]) return prev;
-      return {
-        ...prev,
-        [idParaAdicionar]: { acertos: [], erros: [] }
-      };
-    });
+    if (!baseGabarito[idParaAdicionar]) {
+      baseGabarito[idParaAdicionar] = { acertos: [], erros: [] };
+    }
+
+    const nextFoco = aulasFocoIds.includes(idParaAdicionar)
+      ? aulasFocoIds
+      : [...aulasFocoIds, idParaAdicionar];
+    const nextAcertos = baseGabarito[idParaAdicionar].acertos || [];
+    const nextErros = baseGabarito[idParaAdicionar].erros || [];
+
+    localStorage.setItem('superestrategico_timer_aulas_foco_ids', JSON.stringify(nextFoco));
+    localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', JSON.stringify(baseGabarito));
+    localStorage.setItem('superestrategico_timer_aula_selecionada_id', idParaAdicionar);
+    localStorage.setItem('superestrategico_timer_correct_list', JSON.stringify(nextAcertos));
+    localStorage.setItem('superestrategico_timer_wrong_list', JSON.stringify(nextErros));
+
+    setAulasFocoIds(nextFoco);
+    setGabaritoAulas(baseGabarito);
     setAulaSelecionadaId(idParaAdicionar);
-    triggerDebouncedSync();
+    setAcertosMarcados(nextAcertos);
+    setErrosMarcados(nextErros);
+
+    triggerDebouncedSync('gabarito');
   };
 
   const handleRemoverAulaDoFoco = (idParaRemover: string) => {
     if (aulasFocoIds.length <= 1) {
-      alert("A sessão de foco deve ter pelo menos uma aula vinculada.");
+      setToastMsg({ type: 'info', text: 'A sessão de foco deve ter pelo menos uma aula vinculada.' });
       return;
     }
     const novas = aulasFocoIds.filter(id => id !== idParaRemover);
+    localStorage.setItem('superestrategico_timer_aulas_foco_ids', JSON.stringify(novas));
     setAulasFocoIds(novas);
+
     if (aulaSelecionadaId === idParaRemover) {
-      setAulaSelecionadaId(novas[0]);
+      const novaAtiva = novas[0];
+      const gabAtiva = gabaritoAulas[novaAtiva] || { acertos: [], erros: [] };
+      setAulaSelecionadaId(novaAtiva);
+      setAcertosMarcados(gabAtiva.acertos || []);
+      setErrosMarcados(gabAtiva.erros || []);
+      localStorage.setItem('superestrategico_timer_aula_selecionada_id', novaAtiva);
+      localStorage.setItem('superestrategico_timer_correct_list', JSON.stringify(gabAtiva.acertos || []));
+      localStorage.setItem('superestrategico_timer_wrong_list', JSON.stringify(gabAtiva.erros || []));
     }
-    triggerDebouncedSync();
+    triggerDebouncedSync('gabarito');
   };
 
   const handleClearGabarito = () => {
-    if (window.confirm(`Deseja limpar as marcações da aula ativa (${materiaAtiva?.aulas?.find(a => a.id === aulaGabaritoAtivaId)?.titulo || 'Aula'})?`)) {
-      setGabaritoAulas(prev => ({
-        ...prev,
-        [aulaGabaritoAtivaId]: { acertos: [], erros: [] }
-      }));
-      setAcertosMarcados([]);
-      setErrosMarcados([]);
-      localStorage.removeItem('superestrategico_timer_correct_list');
-      localStorage.removeItem('superestrategico_timer_wrong_list');
-      triggerDebouncedSync();
-    }
+    const tituloAula = materiaAtiva?.aulas?.find(a => a.id === aulaGabaritoAtivaId)?.titulo || 'Aula';
+    setConfirmDialog({
+      title: 'Limpar marcações da aula?',
+      message: `Deseja limpar as marcações da aula ativa (${tituloAula})?`,
+      confirmLabel: 'Limpar Aula',
+      tone: 'danger',
+      onConfirm: () => {
+        const updated = {
+          ...gabaritoAulas,
+          [aulaGabaritoAtivaId]: { acertos: [], erros: [] }
+        };
+        localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', JSON.stringify(updated));
+        localStorage.setItem('superestrategico_timer_correct_list', '[]');
+        localStorage.setItem('superestrategico_timer_wrong_list', '[]');
+
+        setGabaritoAulas(updated);
+        setAcertosMarcados([]);
+        setErrosMarcados([]);
+        triggerDebouncedSync('gabarito');
+      },
+    });
   };
 
   const handleClearTodosGabaritos = () => {
-    if (window.confirm("Deseja realmente limpar as marcações de TODAS as aulas deste bloco?")) {
-      setGabaritoAulas({});
-      setAcertosMarcados([]);
-      setErrosMarcados([]);
-      localStorage.removeItem('superestrategico_timer_correct_list');
-      localStorage.removeItem('superestrategico_timer_wrong_list');
-      localStorage.removeItem('superestrategico_timer_gabarito_multi_aulas');
-      triggerDebouncedSync();
-    }
+    setConfirmDialog({
+      title: 'Limpar todo o bloco?',
+      message: 'Deseja realmente limpar as marcações de TODAS as aulas deste bloco?',
+      confirmLabel: 'Limpar Tudo',
+      tone: 'danger',
+      onConfirm: () => {
+        localStorage.setItem('superestrategico_timer_correct_list', '[]');
+        localStorage.setItem('superestrategico_timer_wrong_list', '[]');
+        localStorage.setItem('superestrategico_timer_gabarito_multi_aulas', '{}');
+        setGabaritoAulas({});
+        setAcertosMarcados([]);
+        setErrosMarcados([]);
+        triggerDebouncedSync('gabarito');
+      },
+    });
   };
 
   const handleToggleLimiteQuestoes = () => {
     const novoLimite = limiteQuestoes === 50 ? 100 : 50;
     setLimiteQuestoes(novoLimite);
     localStorage.setItem('superestrategico_timer_limite_questoes', novoLimite.toString());
+    triggerDebouncedSync('gabarito');
+  };
+
+  // Renderizador Unificado da Registradora de Questões por Tópico com Input Editável Manual (Requisito 2, 3 e 3.1)
+  const renderRegistradoraQuestoesPorTopico = (isModal: boolean = false) => {
+    const aulaAtivaObj = materiaAtiva?.aulas?.find(a => a.id === aulaGabaritoAtivaId);
+    const topicosAula = aulaAtivaObj?.topicos || [];
+    const temTopicos = topicosAula.length > 0;
+    const gabAtivo = gabaritoAulas[aulaGabaritoAtivaId] || {
+      acertos: acertosAtuais,
+      erros: errosAtuais,
+      topicos: {}
+    };
+    const mapTopicosSessao = gabAtivo.topicos || {};
+
+    // Contabilizar progresso de tópicos da aula ativa (considerando já concluídos no edital + marcados na sessão atual)
+    const concluidosAulaCount = topicosAula.filter(t => {
+      const entry = mapTopicosSessao[t.id];
+      if (entry && entry.concluido !== undefined) return Boolean(entry.concluido);
+      if (entry && ((entry.acertos || 0) + (entry.erros || 0) > 0)) return true;
+      return Boolean(t.concluido);
+    }).length;
+    const restantesAulaCount = Math.max(0, topicosAula.length - concluidosAulaCount);
+    const pctTopicosAula = temTopicos ? Math.round((concluidosAulaCount / topicosAula.length) * 100) : 0;
+
+    // Progresso total de tópicos da disciplina ativa
+    const tlMateriaAtiva = materiaAtiva ? obterLinhaDoTempoAulas(materiaAtiva, historico, aulaGabaritoAtivaId) : null;
+
+    return (
+      <div className="flex flex-col gap-3" data-testid={isModal ? 'registradora-topicos-modal' : 'registradora-topicos-inline'}>
+        {/* Barra Superior de Progresso de Tópicos da Disciplina e da Aula Ativa (Requisito 1 e 2) */}
+        <div className={`${isModal ? 'bg-[#0F172A]' : 'bg-[#0C0E12]'} border border-[#1E293B] p-3.5 rounded-lg space-y-2.5`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <span className="text-[#C5A059] font-bold flex items-center gap-1.5">
+              <Layers size={13} className="text-[#C5A059]" />
+              Tópicos da Aula {aulaAtivaObj?.numero !== undefined ? aulaAtivaObj.numero.toString().padStart(2, '0') : '--'}:
+              <strong className="text-white">
+                {temTopicos ? `${concluidosAulaCount}/${topicosAula.length} concluídos (${pctTopicosAula}%)` : 'Sem subtópicos indexados'}
+              </strong>
+            </span>
+            {temTopicos && (
+              <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                restantesAulaCount === 0
+                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+              }`}>
+                {restantesAulaCount === 0
+                  ? '✓ Todos os tópicos concluídos (pronta para avançar)'
+                  : `⏳ Faltam ${restantesAulaCount} ${restantesAulaCount === 1 ? 'tópico' : 'tópicos'} (mantém nesta aula no ciclo)`}
+              </span>
+            )}
+          </div>
+
+          {temTopicos && (
+            <div className="w-full bg-[#1E293B] rounded-full h-1.5 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  restantesAulaCount === 0 ? 'bg-emerald-400' : 'bg-[#C5A059]'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(concluidosAulaCount > 0 ? 4 : 0, pctTopicosAula))}%` }}
+              />
+            </div>
+          )}
+
+          {tlMateriaAtiva && tlMateriaAtiva.totalTopicos > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400 pt-1 border-t border-[#1E293B]/60">
+              <span>Progresso de Tópicos na Disciplina ({materiaAtiva?.sigla}):</span>
+              <span className="text-slate-200 font-bold">
+                {tlMateriaAtiva.topicosConcluidos}/{tlMateriaAtiva.totalTopicos} tópicos ({tlMateriaAtiva.percentualTopicos}%) · faltam {tlMateriaAtiva.topicosRestantes}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Lista de Registradoras Individuais por Tópico (Substitui as 50 Bolinhas — Requisito 3 / 3.1) */}
+        {temTopicos ? (
+          <div className={`${isModal ? 'bg-[#0F172A]' : 'bg-[#0C0E12]'} border border-[#1E293B] p-3 sm:p-4 rounded-lg space-y-2.5`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B]/70 pb-2">
+              <span className="text-[11px] font-mono font-bold text-slate-200 flex items-center gap-1.5">
+                <CheckCircle2 size={13} className="text-[#C5A059]" />
+                Registradora de Questões por Tópico (Clique em +1 ou digite o valor manualmente)
+              </span>
+              <span className="text-[10px] font-mono text-slate-400">
+                Soma da Aula: <strong className="text-white">{acertosAtuais.length + errosAtuais.length} Q</strong> (
+                <strong className="text-emerald-400">+{acertosAtuais.length}</strong> / <strong className="text-rose-400">-{errosAtuais.length}</strong>)
+              </span>
+            </div>
+
+            <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1 custom-scrollbar">
+              {topicosAula.map(topico => {
+                const entrySessao = mapTopicosSessao[topico.id];
+                const acTopico = Math.max(0, Number(entrySessao?.acertos) || 0);
+                const erTopico = Math.max(0, Number(entrySessao?.erros) || 0);
+                const totTopico = acTopico + erTopico;
+                const pctTopico = totTopico > 0 ? Math.round((acTopico / totTopico) * 100) : null;
+                const concluidoTopico = entrySessao && entrySessao.concluido !== undefined
+                  ? Boolean(entrySessao.concluido)
+                  : (totTopico > 0 ? true : Boolean(topico.concluido));
+
+                const histRes = Math.max(0, Number(topico.questoesResolvidas) || 0);
+                const histAc = Math.max(0, Number(topico.questoesAcertadas) || 0);
+                const histEr = Math.max(0, Number(topico.questoesErradas) || 0);
+
+                return (
+                  <div
+                    key={`reg-topico-${isModal ? 'modal' : 'inline'}-${topico.id}`}
+                    className={`p-2.5 sm:p-3 rounded-lg border transition-all flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 ${
+                      concluidoTopico
+                        ? 'bg-emerald-950/15 border-emerald-500/35'
+                        : 'bg-[#08090C]/90 border-[#1E293B] hover:border-[#334155]'
+                    }`}
+                  >
+                    {/* Coluna Esquerda: Checkbox de Conclusão do Tópico + Ordem + Título + Acumulado Anterior */}
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={concluidoTopico}
+                        onChange={(e) => handleAtualizarTopicoGabarito(topico.id, { concluido: e.target.checked })}
+                        className="w-5 h-5 sm:w-4 sm:h-4 mt-0.5 rounded bg-[#0C0E12] border-[#334155] text-emerald-500 accent-emerald-500 cursor-pointer shrink-0 touch-manipulation"
+                        title="Marcar ou desmarcar este tópico como estudado/concluído"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-[#1E293B] text-[#C5A059] shrink-0">
+                              Tópico {topico.ordem}
+                            </span>
+                            <span className={`text-xs font-medium leading-snug break-words ${
+                              concluidoTopico ? 'text-emerald-200' : 'text-slate-200'
+                            }`}>
+                              {topico.titulo}
+                            </span>
+                          </div>
+                          {/* Resumo compacto no topo para telas mobile */}
+                          <div className="flex lg:hidden items-center gap-1 font-mono text-[10px] shrink-0">
+                            <span className="text-slate-300 font-bold">{totTopico} Q</span>
+                            {pctTopico !== null && (
+                              <span className={pctTopico >= 70 ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                                ({pctTopico}%)
+                              </span>
+                            )}
+                            {totTopico > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleAtualizarTopicoGabarito(topico.id, { acertos: 0, erros: 0 })}
+                                className="text-[10px] text-slate-500 hover:text-rose-400 px-1 rounded cursor-pointer"
+                                title="Zerar questões deste tópico na sessão"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {(histRes > 0 || topico.paginaInicio !== undefined) && (
+                          <div className="flex flex-wrap items-center gap-2 mt-1 text-[10px] font-mono text-slate-400">
+                            {topico.paginaInicio !== undefined && (
+                              <span>p. {topico.paginaInicio}{topico.paginaFim !== undefined ? `-${topico.paginaFim}` : ''}</span>
+                            )}
+                            {histRes > 0 && (
+                              <span className="text-slate-400">
+                                Acumulado ant.: <strong className="text-slate-200">{histRes} Q</strong> (<span className="text-emerald-400">+{histAc}</span>/<span className="text-rose-400">-{histEr}</span>)
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Coluna Direita: Registradoras [Certas] e [Erradas] em Grid Responsivo no Mobile + Flex no Desktop */}
+                    <div className="grid grid-cols-1 min-[420px]:grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-2.5 w-full lg:w-auto shrink-0">
+                      {/* Registradora de CERTAS [-] [Input] [+] */}
+                      <div className="flex items-center justify-between sm:justify-start gap-1 sm:gap-1.5 bg-emerald-950/25 border border-emerald-500/30 rounded-lg px-2 sm:px-1.5 py-1 min-h-[44px] sm:min-h-[36px]">
+                        <span className="text-[11px] font-mono font-bold text-emerald-400 mr-0.5">C:</span>
+                        <button
+                          type="button"
+                          onClick={() => handleAtualizarTopicoGabarito(topico.id, { acertos: Math.max(0, acTopico - 1) })}
+                          className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-[#1E293B] hover:bg-[#334155] text-slate-200 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform shrink-0"
+                          aria-label={`Diminuir acertos Tópico ${topico.ordem}`}
+                          title="Diminuir 1 questão certa neste tópico (-1)"
+                        >
+                          -
+                        </button>
+                        <input
+                          type="number"
+                          min="0"
+                          max="999"
+                          inputMode="numeric"
+                          aria-label={`Certas Tópico ${topico.ordem}`}
+                          value={acTopico}
+                          onChange={(e) => {
+                            const val = e.target.value === '' ? 0 : Math.max(0, parseInt(e.target.value, 10) || 0);
+                            handleAtualizarTopicoGabarito(topico.id, { acertos: val });
+                          }}
+                          className="w-12 sm:w-14 min-h-[44px] sm:min-h-[32px] bg-[#08090C] border border-emerald-500/40 focus:border-emerald-400 rounded px-1.5 py-0.5 text-center font-mono text-base sm:text-xs font-bold text-emerald-400 outline-none shrink-0 touch-manipulation"
+                          title="Digite manualmente as questões certas deste tópico para corrigir"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleAtualizarTopicoGabarito(topico.id, { acertos: acTopico + 1 })}
+                          className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform shrink-0"
+                          aria-label={`Aumentar acertos Tópico ${topico.ordem}`}
+                          title="Somar +1 questão certa neste tópico (+1)"
+                        >
+                          +
+                        </button>
+                      </div>
+
+                      {/* Registradora de ERRADAS [-] [Input] [+] */}
+                      <div className="flex items-center justify-between sm:justify-start gap-1 sm:gap-1.5 bg-rose-950/25 border border-rose-500/30 rounded-lg px-2 sm:px-1.5 py-1 min-h-[44px] sm:min-h-[36px]">
+                        <span className="text-[11px] font-mono font-bold text-rose-400 hidden xs:inline sm:inline mr-0.5">E:</span>
+                        <button
+                          type="button"
+                          onClick={() => handleAtualizarTopicoGabarito(topico.id, { erros: Math.max(0, erTopico - 1) })}
+                          className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-[#1E293B] hover:bg-[#334155] text-slate-200 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform shrink-0"
+                          aria-label={`Diminuir erros Tópico ${topico.ordem}`}
+                          title="Diminuir 1 questão errada neste tópico (-1)"
+                        >
+                          -
+                        </button>
+                        <input
+                          type="number"
+                          min="0"
+                          max="999"
+                          inputMode="numeric"
+                          aria-label={`Erradas Tópico ${topico.ordem}`}
+                          value={erTopico}
+                          onChange={(e) => {
+                            const val = e.target.value === '' ? 0 : Math.max(0, parseInt(e.target.value, 10) || 0);
+                            handleAtualizarTopicoGabarito(topico.id, { erros: val });
+                          }}
+                          className="w-12 sm:w-14 min-h-[44px] sm:min-h-[32px] bg-[#08090C] border border-rose-500/40 focus:border-rose-400 rounded px-1.5 py-0.5 text-center font-mono text-base sm:text-xs font-bold text-rose-400 outline-none shrink-0 touch-manipulation"
+                          title="Digite manualmente as questões erradas deste tópico para corrigir"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleAtualizarTopicoGabarito(topico.id, { erros: erTopico + 1 })}
+                          className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform shrink-0"
+                          aria-label={`Aumentar erros Tópico ${topico.ordem}`}
+                          title="Somar +1 questão errada neste tópico (+1)"
+                        >
+                          +
+                        </button>
+                      </div>
+
+                      {/* Resumo do Tópico na Sessão (Desktop) */}
+                      <div className="hidden lg:flex items-center gap-1 min-w-[68px] justify-end font-mono text-[11px]">
+                        <span className="text-slate-300 font-bold">{totTopico} Q</span>
+                        {pctTopico !== null && (
+                          <span className={pctTopico >= 70 ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                            ({pctTopico}%)
+                          </span>
+                        )}
+                        {totTopico > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleAtualizarTopicoGabarito(topico.id, { acertos: 0, erros: 0 })}
+                            className="text-[10px] text-slate-500 hover:text-rose-400 px-1 rounded cursor-pointer"
+                            title="Zerar questões deste tópico na sessão"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Registradora Geral da Aula (Ajuste Manual Direto / Fallback para Aulas sem Tópicos) */}
+        <div className={`${isModal ? 'bg-[#0F172A]' : 'bg-[#0C0E12]'} border border-[#1E293B] p-3 sm:p-4 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-sm`}>
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-[#C5A059]" />
+            <span className="text-xs sm:text-[11px] font-mono text-slate-300 font-semibold">
+              Ajuste Direto do Total da Aula ({aulaAtivaObj?.numero !== undefined ? `Aula ${aulaAtivaObj.numero.toString().padStart(2, '0')}` : 'Aula Ativa'}):
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2.5 sm:gap-4 w-full md:w-auto">
+            {/* Bloco Certas */}
+            <div className="flex items-center justify-between sm:justify-start gap-1 sm:gap-1.5 bg-emerald-950/25 border border-emerald-500/30 rounded-lg px-2 sm:px-2 py-1 min-h-[44px] sm:min-h-[36px]">
+              <span className="text-[11px] font-mono font-bold text-emerald-400 hidden xs:inline sm:inline mr-0.5">Certas:</span>
+              <button
+                type="button"
+                onClick={() => handleSetQtdAcertos(Math.max(0, acertosAtuais.length - 1), true)}
+                className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-[#1E293B] hover:bg-[#334155] text-slate-200 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform"
+                aria-label="Diminuir total de acertos"
+                title="Diminuir acertos (-1)"
+              >
+                -
+              </button>
+              <input
+                type="number"
+                min="0"
+                max="999"
+                inputMode="numeric"
+                aria-label="Total de questões certas da aula"
+                value={acertosAtuais.length}
+                onChange={(e) => handleSetQtdAcertos(e.target.value === '' ? 0 : (parseInt(e.target.value, 10) || 0), true)}
+                className="w-12 sm:w-14 min-h-[44px] sm:min-h-[32px] bg-[#08090C] border border-emerald-500/40 rounded px-1.5 py-0.5 text-center font-mono text-base sm:text-xs font-bold text-emerald-400 outline-none touch-manipulation"
+              />
+              <button
+                type="button"
+                onClick={() => handleSetQtdAcertos(acertosAtuais.length + 1, true)}
+                className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform"
+                aria-label="Aumentar total de acertos"
+                title="Aumentar acertos (+1)"
+              >
+                +
+              </button>
+            </div>
+
+            {/* Bloco Erradas */}
+            <div className="flex items-center justify-between sm:justify-start gap-1 sm:gap-1.5 bg-rose-950/25 border border-rose-500/30 rounded-lg px-2 sm:px-2 py-1 min-h-[44px] sm:min-h-[36px]">
+              <span className="text-[11px] font-mono font-bold text-rose-400 hidden xs:inline sm:inline mr-0.5">Erradas:</span>
+              <button
+                type="button"
+                onClick={() => handleSetQtdErros(Math.max(0, errosAtuais.length - 1), true)}
+                className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-[#1E293B] hover:bg-[#334155] text-slate-200 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform"
+                aria-label="Diminuir total de erros"
+                title="Diminuir erros (-1)"
+              >
+                -
+              </button>
+              <input
+                type="number"
+                min="0"
+                max="999"
+                inputMode="numeric"
+                aria-label="Total de questões erradas da aula"
+                value={errosAtuais.length}
+                onChange={(e) => handleSetQtdErros(e.target.value === '' ? 0 : (parseInt(e.target.value, 10) || 0), true)}
+                className="w-12 sm:w-14 min-h-[44px] sm:min-h-[32px] bg-[#08090C] border border-rose-500/40 rounded px-1.5 py-0.5 text-center font-mono text-base sm:text-xs font-bold text-rose-400 outline-none touch-manipulation"
+              />
+              <button
+                type="button"
+                onClick={() => handleSetQtdErros(errosAtuais.length + 1, true)}
+                className="w-11 h-11 sm:w-8 sm:h-8 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-mono font-bold text-base sm:text-xs flex items-center justify-center cursor-pointer touch-manipulation active:scale-90 transition-transform"
+                aria-label="Aumentar total de erros"
+                title="Aumentar erros (+1)"
+              >
+                +
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   // --- ANÁLISE DE CICLOS INTEGRADA ---
   // Obter média de metas de acordo com o bloco do concurso TCU
   const obterMetaMateria = (m: Materia): number => {
-    return m.metaAcertos !== undefined ? m.metaAcertos : (['CEX', 'AFO', 'AUD'].includes(m.sigla) ? 95 : 90);
+    return m.metaAcertos !== undefined ? m.metaAcertos : (['CEX', 'AFO', 'AUD'].includes(m.sigla) ? 95 : metaPadrao);
   };
-
-  // Coleta histórico de logs ordenados cronologicamente (antigo para novo) do assunto selecionado
-  const logsMateriaAnalitica = historico
-    .filter(log => log.materiaId === materiaAnaliticaId)
-    .slice()
-    .reverse();
 
   const materiaAnaliticaObjeto = materias.find(m => m.id === materiaAnaliticaId) || materias[0];
 
-  // Quantas vezes o edital completo foi ciclado (mínimo de ciclos entre todas as disciplinas)
-  const vezesEditalCiclado = materias.length > 0
-    ? Math.min(...materias.map(m => {
-        const logsM = historico.filter(h => h.materiaId === m.id);
-        return m.aulas.length > 0
-          ? Math.min(...m.aulas.map(aula => logsM.filter(h => h.aulaId === aula.id).length))
-          : 0;
-      }))
-    : 0;
+  // Coleta histórico de logs ordenados cronologicamente (antigo para novo) do assunto selecionado (ACH-F11-05)
+  const logsMateriaAnalitica = historico
+    .filter(log => isLogTcuLocal(log) && casarMateriaLog(materiaAnaliticaObjeto, log.materiaId))
+    .slice()
+    .reverse();
 
-  const ciclosMateria = materiaAnaliticaObjeto?.aulas && materiaAnaliticaObjeto.aulas.length > 0
-    ? Math.min(...materiaAnaliticaObjeto.aulas.map(a => logsMateriaAnalitica.filter(h => h.aulaId === a.id).length))
+  // Quantas vezes o edital completo foi ciclado (ACH-F6-02 & ACH-F11-02: paridade canônica com metricasConsolidadas e ciclosFechadosBase)
+  const calcularCiclosMateriaCanonico = (m: Materia, logsM: LogSessao[]): number => {
+    if (!m.aulas || m.aulas.length === 0) return 0;
+    const girosPorLogs = Math.min(...m.aulas.map(aula => logsM.filter(h => h.aulaId === aula.id).length));
+    const concluidasCount = m.aulas.filter(a => {
+      const temParcial = Boolean(
+        a.topicos && a.topicos.length > 0 && a.topicos.some(t => t.concluido) && a.topicos.some(t => !t.concluido)
+      );
+      return a.status === StatusAula.Concluido && !temParcial;
+    }).length;
+    const girosStatus = concluidasCount >= m.aulas.length ? 1 : 0;
+    return Math.max(girosPorLogs, girosStatus);
+  };
+
+  const metricasConsolidadasCiclo = React.useMemo(
+    () => calcularMetricasConsolidadas(materias, historico, { ciclosFechadosBase, simulados, redacoes, metaPadrao }),
+    [materias, historico, ciclosFechadosBase, simulados, redacoes, metaPadrao]
+  );
+  const vezesEditalCiclado = metricasConsolidadasCiclo.edital.vezesEditalCiclado;
+
+  const ciclosMateria = materiaAnaliticaObjeto
+    ? calcularCiclosMateriaCanonico(materiaAnaliticaObjeto, logsMateriaAnalitica)
     : 0;
 
   return (
@@ -881,205 +1948,792 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
         </button>
       </div>
 
-      {/* RENDER SUB ABA 1: FOCO ATIVO & CRONÔMETRO */}
+      {/* Banner de Aviso de Concorrência Multi-Aba */}
+      {avisoMultiAba && (
+        <div className="bg-amber-950/40 border border-amber-500/40 rounded p-3 text-xs text-amber-200 flex items-center justify-between gap-3 animate-fade-in shadow-md">
+          <div className="flex items-center gap-2">
+            <span className="text-base">⚠️</span>
+            <span>
+              <strong>Atenção:</strong> O cronômetro foi iniciado em outra aba ou dispositivo. Esta aba foi sincronizada e pausada para evitar dupla contagem de horas e colisão de escrita.
+            </span>
+          </div>
+          <button
+            onClick={() => setAvisoMultiAba(false)}
+            className="px-2 py-1 text-[11px] bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 rounded font-semibold cursor-pointer shrink-0"
+          >
+            Entendido
+          </button>
+        </div>
+      )}
+
+      {/* RENDER SUB ABA 1: FOCO ATIVO & CRONÔMETRO + GABARITO EM TEMPO REAL INTEGRADO */}
       {subAba === 'timer' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 animate-editorial-node" id="timer-mode-layout">
-          
-          {/* Seção Principal (Bento Col: Trigger Card de Foco) */}
-          <div className="lg:col-span-2 flex flex-col">
+        <div className="space-y-4 sm:space-y-6 animate-editorial-node w-full min-w-0 overflow-hidden">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 lg:gap-6 w-full min-w-0 overflow-hidden" id="timer-mode-layout">
             
-            {/* Trigger Card de Foco */}
-            <div className="bg-[#0F172A] border border-[#1E293B] rounded p-6 shadow-sm flex flex-col justify-between space-y-6 flex-1 h-full" id="trigger-study-card">
+            {/* Seção Principal (Bento Col: Trigger Card de Foco & Cronômetro ao Vivo) */}
+            <div className="lg:col-span-2 flex flex-col w-full min-w-0 overflow-hidden">
               
-              <div className="flex justify-between items-start" id="timer-box-header">
-                <div className="space-y-2">
-                  <span 
-                    className="text-[10px] font-mono font-black uppercase tracking-widest text-[#E2E8F0] px-2 py-1 rounded"
-                    style={{ backgroundColor: materiaAtiva?.cor || '#3b82f6' }}
-                  >
-                    Matéria Atual do Ciclo: {materiaAtiva?.sigla || 'TCU'}
-                  </span>
-                  <h3 className="text-2xl font-display font-medium text-white mt-1">{materiaAtiva?.nome || 'Selecione uma matéria'}</h3>
-                  <p className="text-xs text-[#94A3B8]">Meta recomendada de hoje: <strong className="text-[#C5A059]">{targetMinutos} minutos</strong> focados</p>
-                </div>
+              {/* Trigger Card de Foco */}
+              <div className="bg-[#0F172A] border border-[#1E293B] rounded p-3.5 sm:p-6 shadow-sm flex flex-col justify-between space-y-4 sm:space-y-5 flex-1 h-full w-full min-w-0 overflow-hidden" id="trigger-study-card">
                 
-                <div className="flex space-x-1.5" id="cycle-navigation-actions">
-                  <button 
-                    onClick={handleAnteriorItemCiclo}
-                    className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#C5A059] px-3 py-1.5 rounded-full text-xs font-semibold border border-[#1E293B] transition-colors cursor-pointer active:scale-[0.96]"
-                  >
-                    ⬅️ Anterior
-                  </button>
-                  <button 
-                    onClick={handleProximoItemCiclo}
-                    className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#C5A059] px-3 py-1.5 rounded-full text-xs font-semibold border border-[#1E293B] transition-colors cursor-pointer active:scale-[0.96]"
-                  >
-                    Próximo ➡️
-                  </button>
+                <div className="flex flex-wrap justify-between items-start gap-2.5 sm:gap-3" id="timer-box-header">
+                  <div className="space-y-1.5 sm:space-y-2 min-w-0">
+                    <span 
+                      className="text-[10px] font-mono font-black uppercase tracking-widest text-[#E2E8F0] px-2 py-1 rounded inline-block"
+                      style={{ backgroundColor: materiaAtiva?.cor || '#3b82f6' }}
+                    >
+                      Matéria Atual do Ciclo: {materiaAtiva?.sigla || 'TCU'}
+                    </span>
+                    <h2 className="text-xl sm:text-2xl font-display font-medium text-white mt-1 break-words">{materiaAtiva?.nome || 'Selecione uma matéria'}</h2>
+                    <p className="text-xs text-[#94A3B8]">Meta recomendada de hoje: <strong className="text-[#C5A059]">{targetMinutos} minutos</strong> focados</p>
+                  </div>
+                  
+                  <div className="flex space-x-1.5 shrink-0" id="cycle-navigation-actions">
+                    <button 
+                      type="button"
+                      onClick={handleAnteriorItemCiclo}
+                      className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#C5A059] px-3 py-1.5 min-h-[44px] sm:min-h-0 rounded-full text-xs font-semibold border border-[#1E293B] transition-colors cursor-pointer active:scale-[0.96] flex items-center"
+                    >
+                      ⬅️ Anterior
+                    </button>
+                    <button 
+                      type="button"
+                      onClick={handleProximoItemCiclo}
+                      className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#C5A059] px-3 py-1.5 min-h-[44px] sm:min-h-0 rounded-full text-xs font-semibold border border-[#1E293B] transition-colors cursor-pointer active:scale-[0.96] flex items-center"
+                    >
+                      Próximo ➡️
+                    </button>
+                  </div>
                 </div>
-              </div>
 
-              {/* Escolha da Aula Ativa do Estratégia */}
-              <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-4 space-y-3" id="lesson-linking-panel">
-                <label className="text-[10px] font-mono font-bold uppercase tracking-widest text-[#64748B] block">
-                  Vincular estudo ao tópico do Estratégia Concursos:
-                </label>
-                <select 
-                  value={aulaSelecionadaId} 
-                  onChange={(e) => setAulaSelecionadaId(e.target.value)}
-                  className="w-full bg-[#1E293B] border border-[#2D3748] rounded px-3 py-2 text-sm text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans transition-all"
-                >
-                  {(materiaAtiva?.aulas || []).map(a => (
-                    <option key={a.id} value={a.id} className="bg-[#0F172A] text-[#E2E8F0]">
-                      Aula {a.numero.toString().padStart(2, '0')} - {a.titulo} ({a.status})
-                    </option>
-                  ))}
-                </select>
+                {/* Escolha da Aula Ativa do Estratégia */}
+                <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 sm:p-4 space-y-2 sm:space-y-3 w-full min-w-0 overflow-hidden" id="lesson-linking-panel">
+                  <div className="flex items-center justify-between gap-2 w-full min-w-0">
+                    <label htmlFor="select-aula-estrategia" className="text-[10px] font-mono font-bold uppercase tracking-widest text-[#94A3B8] block truncate">
+                      Vincular estudo ao tópico do Estratégia:
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setDetalhesAulaAbertoMobile(prev => !prev)}
+                      className="lg:hidden inline-flex items-center gap-1 text-[10px] font-mono text-[#C5A059] bg-[#1E293B] hover:bg-[#2D3748] px-3 min-h-[44px] sm:min-h-0 rounded border border-[#C5A059]/30 transition-colors shrink-0 cursor-pointer"
+                    >
+                      {detalhesAulaAbertoMobile ? '▲ Ocultar' : '▼ Detalhes'}
+                    </button>
+                  </div>
 
-                {(() => {
-                  const aulaInfo = materiaAtiva?.aulas?.find(a => a.id === aulaSelecionadaId);
-                  if (!aulaInfo) return null;
-                  const qResolv = aulaInfo.questoesResolvidas || 0;
-                  const qAcert = aulaInfo.questoesAcertadas || 0;
-                  const qErr = aulaInfo.questoesErradas || 0;
-                  const pct = qResolv > 0 ? Math.round((qAcert / qResolv) * 100) : 0;
-                  const target = obterMetaMateria(materiaAtiva);
+                  <div className="w-full min-w-0 max-w-full">
+                    <select 
+                      id="select-aula-estrategia"
+                      aria-label="Vincular estudo ao tópico do Estratégia"
+                      value={aulaSelecionadaId} 
+                      onChange={(e) => handleSelecionarAulaAtiva(e.target.value)}
+                      className="w-full max-w-full bg-[#1E293B] border border-[#2D3748] rounded px-2 sm:px-3 py-1.5 sm:py-2 text-xs sm:text-sm text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans transition-all truncate pr-7 h-11 sm:h-9"
+                      style={{ maxWidth: '100%' }}
+                    >
+                      {(materiaAtiva?.aulas || []).map(a => {
+                        const numStr = a.numero.toString().padStart(2, '0');
+                        const cleanTitulo = a.titulo.replace(new RegExp(`^((?:Aula\\s*0?${a.numero}|Aula\\s*\\d+)\\s*[-–:]\\s*)+`, 'i'), '').trim();
+                        // Truncate option text physically to max 34 chars so mobile browsers (Android/iOS) do not expand select width
+                        const shortTitulo = cleanTitulo.length > 34 ? cleanTitulo.slice(0, 34) + '...' : cleanTitulo;
+                        return (
+                          <option key={a.id} value={a.id} className="bg-[#0F172A] text-[#E2E8F0]">
+                            Aula {numStr} - {shortTitulo || cleanTitulo} ({a.status})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
 
-                  return (
-                    <div className="bg-[#0F172A] p-3.5 rounded border border-[#1E293B] w-full space-y-2.5" id="selected-lesson-stats">
-                      {/* Última Sessão */}
-                      <div className="flex flex-col sm:flex-row sm:items-center text-xs font-mono gap-1.5 sm:gap-4 border-b border-[#1E293B]/50 pb-2.5">
-                        <span className="text-[#C5A059] font-bold sm:w-[130px] w-full shrink-0">Última Sessão:</span>
-                        {ultimoLog ? (
-                          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-4 flex-1">
-                            <span className="text-[#E2E8F0] bg-[#1E293B] px-1.5 py-0.5 rounded text-[10px] font-sans font-bold sm:w-[105px] w-auto text-center shrink-0">{ultimoLog.tipo}</span>
-                            {ultimoLog.questoesResolvidas > 0 ? (
-                              (() => {
-                                const pctUltimo = Math.round((ultimoLog.questoesAcertadas / ultimoLog.questoesResolvidas) * 100);
-                                return (
-                                  <>
-                                    <span className="text-white font-bold sm:w-[110px] w-auto shrink-0">{ultimoLog.questoesResolvidas} questões</span>
-                                    <span className="text-emerald-400 sm:w-[90px] w-auto shrink-0">{ultimoLog.questoesAcertadas} acertos</span>
-                                    <span className="text-rose-400 sm:w-[80px] w-auto shrink-0">{ultimoLog.questoesErradas} erros</span>
-                                    <span className={`font-bold flex-1 ${pctUltimo >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
-                                      {pctUltimo}% aproveitamento
-                                    </span>
-                                  </>
-                                );
-                              })()
-                            ) : (
-                              <>
-                                <span className="text-slate-300 font-semibold sm:w-[110px] w-auto shrink-0">{ultimoLog.duracaoMinutos} min</span>
-                                <span className="text-[#64748B] italic flex-1">Nenhuma questão realizada nesta sessão</span>
-                              </>
+                  {(() => {
+                    const aulaInfo = materiaAtiva?.aulas?.find(a => a.id === aulaSelecionadaId);
+                    if (!aulaInfo) return null;
+                    const recAula = obterMetricasReconciliadasAula(aulaInfo, historico);
+                    const qResolv = recAula.questoesResolvidas;
+                    const qAcert = recAula.questoesAcertadas;
+                    const qErr = recAula.questoesErradas;
+                    const pct = recAula.taxaAcerto;
+                    const target = obterMetaMateria(materiaAtiva);
+
+                    const tlMateriaAtiva = obterLinhaDoTempoAulas(materiaAtiva, historico, aulaSelecionadaId);
+                    const gabTopicosAtiva = gabaritoAulas[aulaInfo.id]?.topicos || {};
+                    const totalTopicosAula = aulaInfo.topicos?.length || 0;
+                    const topicosConcluidosAula = (aulaInfo.topicos || []).filter(t => {
+                      const g = gabTopicosAtiva[t.id];
+                      if (g && typeof g.concluido === 'boolean') return g.concluido;
+                      if (g && ((g.acertos || 0) + (g.erros || 0) > 0)) return true;
+                      return Boolean(t.concluido);
+                    }).length;
+                    const topicosFaltantesAula = Math.max(0, totalTopicosAula - topicosConcluidosAula);
+
+                    return (
+                      <>
+                        {/* Micro-Chips Informativos Mobile (Sempre visível no mobile quando recolhido) */}
+                        <div className="lg:hidden flex flex-col gap-1.5 w-full min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono py-0.5">
+                            <span className="bg-[#1E293B] text-[#C5A059] px-2 py-0.5 rounded border border-[#C5A059]/30 font-bold shrink-0">
+                              🎯 Aula {aulaInfo.numero.toString().padStart(2, '0')}
+                            </span>
+                            <span className="bg-[#1E293B]/70 text-slate-300 px-2 py-0.5 rounded border border-[#1E293B] shrink-0">
+                              ⏱ {targetMinutos}m hoje
+                            </span>
+                            {totalTopicosAula > 0 && (
+                              <span className="bg-[#1E293B]/70 text-slate-200 px-2 py-0.5 rounded border border-[#1E293B] shrink-0">
+                                📝 {topicosConcluidosAula}/{totalTopicosAula} tópicos{topicosConcluidosAula > 0 && topicosFaltantesAula > 0 ? ` (faltam ${topicosFaltantesAula})` : ''}
+                              </span>
                             )}
-                          </div>
-                        ) : (
-                          <span className="text-[#64748B] italic">Você ainda não estudou esta aula.</span>
-                        )}
-                      </div>
-
-                      {/* Histórico Acumulado */}
-                      <div className="flex flex-col sm:flex-row sm:items-center text-xs font-mono gap-1.5 sm:gap-4 pt-0.5">
-                        <span className="text-[#64748B] font-bold sm:w-[130px] w-full shrink-0">Total Acumulado:</span>
-                        {qResolv > 0 ? (
-                          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-4 flex-1">
-                            <span className="text-[#64748B] bg-[#1E293B]/65 px-1.5 py-0.5 rounded text-[10px] font-sans font-bold sm:w-[105px] w-auto text-center shrink-0">Geral</span>
-                            <span className="text-white font-bold sm:w-[110px] w-auto shrink-0">{qResolv} questões</span>
-                            <span className="text-emerald-400 sm:w-[90px] w-auto shrink-0">{qAcert} acertos</span>
-                            <span className="text-rose-400 sm:w-[80px] w-auto shrink-0">{qErr} erros</span>
-                            <span className={`font-bold flex-1 ${pct >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
-                              {pct}% aproveitamento (Meta: {target}%)
+                            {tlMateriaAtiva.totalTopicos > 0 && (
+                              <span className="bg-emerald-950/30 text-emerald-300 px-2 py-0.5 rounded border border-emerald-500/30 shrink-0">
+                                📑 {tlMateriaAtiva.topicosConcluidos}/{tlMateriaAtiva.totalTopicos} tópicos em {materiaAtiva.sigla} ({tlMateriaAtiva.percentualTopicos}%)
+                              </span>
+                            )}
+                            <span className="bg-[#1E293B]/70 text-slate-400 capitalize px-2 py-0.5 rounded border border-[#1E293B] shrink-0">
+                              {aulaInfo.status.replace('_', ' ')}
                             </span>
                           </div>
-                        ) : (
-                          <span className="text-[#64748B] italic">Nenhuma questão realizada nesta aula.</span>
-                        )}
-                      </div>
+                          <button
+                            type="button"
+                            onClick={() => setDetalhesAulaAbertoMobile(prev => !prev)}
+                            className="w-full text-center py-1.5 px-2 bg-[#1E293B]/60 hover:bg-[#1E293B] text-[#C5A059] hover:text-[#d6b26a] font-mono text-[10px] font-bold uppercase tracking-wider rounded border border-[#C5A059]/25 transition-all cursor-pointer"
+                          >
+                            {detalhesAulaAbertoMobile ? '▲ Ocultar Estatísticas & Linha do Tempo' : '📊 Ver Estatísticas & Linha do Tempo'}
+                          </button>
+                        </div>
+
+                        {/* Bloco de Estatísticas e Linha do Tempo:
+                            Sempre visível no Desktop (lg:block).
+                            No Mobile: abre apenas se detalhesAulaAbertoMobile for true */}
+                        <div className={`${detalhesAulaAbertoMobile ? 'block' : 'hidden lg:block'} bg-[#0F172A] p-2.5 sm:p-3.5 rounded border border-[#1E293B] w-full min-w-0 space-y-2.5 overflow-hidden`} id="selected-lesson-stats">
+                          {/* Última Sessão */}
+                          <div className="flex flex-col sm:flex-row sm:items-center text-xs font-mono gap-1.5 sm:gap-4 border-b border-[#1E293B]/50 pb-2.5 min-w-0">
+                            <span className="text-[#C5A059] font-bold sm:w-[130px] w-full shrink-0 text-[11px] sm:text-xs">Última Sessão:</span>
+                            {ultimoLog ? (
+                              <div className="flex flex-wrap items-center gap-1.5 sm:gap-4 flex-1 min-w-0">
+                                <span className="text-[#E2E8F0] bg-[#1E293B] px-1.5 py-0.5 rounded text-[10px] font-sans font-bold sm:w-[105px] w-auto text-center shrink-0">{ultimoLog.tipo}</span>
+                                {ultimoLog.questoesResolvidas > 0 ? (
+                                  (() => {
+                                    const pctUltimo = Math.round((ultimoLog.questoesAcertadas / ultimoLog.questoesResolvidas) * 100);
+                                    return (
+                                      <>
+                                        <span className="text-white font-bold sm:w-[110px] w-auto shrink-0 text-[11px] sm:text-xs">{ultimoLog.questoesResolvidas} questões</span>
+                                        <span className="text-emerald-400 sm:w-[90px] w-auto shrink-0 text-[11px] sm:text-xs">{ultimoLog.questoesAcertadas} acertos</span>
+                                        <span className="text-rose-400 sm:w-[80px] w-auto shrink-0 text-[11px] sm:text-xs">{ultimoLog.questoesErradas} erros</span>
+                                        <span className={`font-bold flex-1 text-[11px] sm:text-xs min-w-0 sm:min-w-[110px] ${pctUltimo >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
+                                          {pctUltimo}% aprov.
+                                        </span>
+                                      </>
+                                    );
+                                  })()
+                                ) : (
+                                  <>
+                                    <span className="text-slate-300 font-semibold sm:w-[110px] w-auto shrink-0 text-[11px] sm:text-xs">{ultimoLog.duracaoMinutos} min</span>
+                                    <span className="text-[#64748B] italic flex-1 text-[11px] sm:text-xs break-words">Nenhuma questão nesta sessão</span>
+                                  </>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-[#64748B] italic text-[11px] sm:text-xs">Você ainda não estudou esta aula.</span>
+                            )}
+                          </div>
+
+                          {/* Histórico Acumulado */}
+                          <div className="flex flex-col sm:flex-row sm:items-center text-xs font-mono gap-1.5 sm:gap-4 border-b border-[#1E293B]/50 pb-2.5 min-w-0">
+                            <span className="text-[#64748B] font-bold sm:w-[130px] w-full shrink-0 text-[11px] sm:text-xs">Total Acumulado:</span>
+                            {qResolv > 0 ? (
+                              <div className="flex flex-wrap items-center gap-1.5 sm:gap-4 flex-1 min-w-0">
+                                <span className="text-[#64748B] bg-[#1E293B]/65 px-1.5 py-0.5 rounded text-[10px] font-sans font-bold sm:w-[105px] w-auto text-center shrink-0">Geral</span>
+                                <span className="text-white font-bold sm:w-[110px] w-auto shrink-0 text-[11px] sm:text-xs">{qResolv} questões</span>
+                                <span className="text-emerald-400 sm:w-[90px] w-auto shrink-0 text-[11px] sm:text-xs">{qAcert} acertos</span>
+                                <span className="text-rose-400 sm:w-[80px] w-auto shrink-0 text-[11px] sm:text-xs">{qErr} erros</span>
+                                <span className={`font-bold flex-1 text-[11px] sm:text-xs min-w-0 sm:min-w-[140px] ${pct >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
+                                  {pct}% aprov. (Meta: {target}%)
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-[#64748B] italic text-[11px] sm:text-xs">Nenhuma questão realizada nesta aula.</span>
+                            )}
+                          </div>
+
+                          {/* Linha do Tempo de Aulas da Matéria (Estudadas Anteriormente -> Aula Atual -> Próximas Futuras) */}
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1 w-full min-w-0" id="active-subject-lesson-timeline">
+                            <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 space-y-1 min-w-0 overflow-hidden">
+                              <div className="flex items-center justify-between text-[10px] font-mono">
+                                <span className="text-emerald-400 font-bold uppercase tracking-wider">✓ Aulas Estudadas</span>
+                                <span className="text-slate-400">{tlMateriaAtiva.totalEstudadas}/{tlMateriaAtiva.totalAulas}</span>
+                              </div>
+                              {tlMateriaAtiva.totalTopicos > 0 && (
+                                <div className="flex items-center justify-between text-[10px] font-mono border-b border-[#1E293B]/60 pb-1">
+                                  <span className="text-slate-400">Progresso de Tópicos ({materiaAtiva.sigla}):</span>
+                                  <span className="text-emerald-400 font-bold">
+                                    {tlMateriaAtiva.topicosConcluidos}/{tlMateriaAtiva.totalTopicos} ({tlMateriaAtiva.percentualTopicos}%)
+                                  </span>
+                                </div>
+                              )}
+                              {tlMateriaAtiva.ultimaAulaEstudada ? (
+                                <div className="space-y-1 min-w-0">
+                                  {(() => {
+                                    const uAula = tlMateriaAtiva.ultimaAulaEstudada.aula;
+                                    const uNum = uAula.numero.toString().padStart(2, '0');
+                                    const uClean = uAula.titulo.replace(new RegExp(`^Aula\\s*0?${uAula.numero}\\s*[-–:]\\s*`, 'i'), '').trim();
+                                    return (
+                                      <p className="text-[11px] font-bold text-slate-200 truncate" title={`Aula ${uNum} - ${uAula.titulo}`}>
+                                        Última: Aula {uNum} - {uClean || uAula.titulo}
+                                      </p>
+                                    );
+                                  })()}
+                                  <p className="text-[10px] font-mono text-slate-400 truncate">
+                                    {tlMateriaAtiva.ultimaAulaEstudada.minutosTotais}m · {tlMateriaAtiva.ultimaAulaEstudada.questoesResolvidas}Q
+                                    {tlMateriaAtiva.ultimaAulaEstudada.aproveitamento !== null ? ` (${tlMateriaAtiva.ultimaAulaEstudada.aproveitamento}%)` : ''}
+                                  </p>
+                                  <TopicosAulaVisualizador
+                                    aula={tlMateriaAtiva.ultimaAulaEstudada.aula}
+                                    materiaId={materiaAtiva.id}
+                                    variante="timeline"
+                                    permitirConclusao={false}
+                                    onEditarTopicos={() => setAulaParaEditarTopicos({ materia: materiaAtiva, aula: tlMateriaAtiva.ultimaAulaEstudada!.aula })}
+                                  />
+                                </div>
+                              ) : (
+                                <p className="text-[11px] text-slate-500 italic">
+                                  Nenhuma aula concluída anteriormente (iniciando pela Aula 00).
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="bg-[#0C0E12] border border-[#C5A059]/40 rounded p-2.5 space-y-1 min-w-0 overflow-hidden">
+                              <div className="flex items-center justify-between text-[10px] font-mono">
+                                <span className="text-[#C5A059] font-bold uppercase tracking-wider">🎯 Aula Atual (Meta)</span>
+                                <span className="text-[#C5A059]">{targetMinutos}m hoje</span>
+                              </div>
+                              {tlMateriaAtiva.aulaAtual ? (
+                                <div className="space-y-1 min-w-0">
+                                  {(() => {
+                                    const cAula = tlMateriaAtiva.aulaAtual;
+                                    const cNum = cAula.numero.toString().padStart(2, '0');
+                                    const cClean = cAula.titulo.replace(new RegExp(`^Aula\\s*0?${cAula.numero}\\s*[-–:]\\s*`, 'i'), '').trim();
+                                    return (
+                                      <p className="text-[11px] font-bold text-white truncate" title={`Aula ${cNum} - ${cAula.titulo}`}>
+                                        Aula {cNum} - {cClean || cAula.titulo}
+                                      </p>
+                                    );
+                                  })()}
+                                  <p className="text-[10px] font-mono text-slate-400">
+                                    Status: <span className="text-[#C5A059]">{tlMateriaAtiva.aulaAtual.status}</span>
+                                  </p>
+                                  <TopicosAulaVisualizador
+                                    aula={tlMateriaAtiva.aulaAtual}
+                                    materiaId={materiaAtiva.id}
+                                    variante="timeline"
+                                    destaqueDourado={true}
+                                    permitirConclusao={true}
+                                    onToggleTopico={(topicoId) => handleToggleTopicoAula(materiaAtiva.id, tlMateriaAtiva.aulaAtual!, topicoId)}
+                                    onEditarTopicos={() => setAulaParaEditarTopicos({ materia: materiaAtiva, aula: tlMateriaAtiva.aulaAtual! })}
+                                  />
+                                </div>
+                              ) : (
+                                <p className="text-[11px] text-slate-500 italic">Edital concluído nesta matéria.</p>
+                              )}
+                            </div>
+
+                            <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 space-y-1 min-w-0 overflow-hidden">
+                              <div className="flex items-center justify-between text-[10px] font-mono">
+                                <span className="text-sky-400 font-bold uppercase tracking-wider">⏭ Próximas Aulas Futuras</span>
+                                <span className="text-slate-400">{tlMateriaAtiva.aulasFuturas.length} na fila</span>
+                              </div>
+                              {tlMateriaAtiva.aulasFuturas.length > 0 ? (
+                                <div className="space-y-1 min-w-0">
+                                  <div className="space-y-0.5 min-w-0">
+                                    {tlMateriaAtiva.aulasFuturas.slice(0, 2).map((af, idxAf) => {
+                                      const afNum = af.numero.toString().padStart(2, '0');
+                                      const afClean = af.titulo.replace(new RegExp(`^Aula\\s*0?${af.numero}\\s*[-–:]\\s*`, 'i'), '').trim();
+                                      return (
+                                        <p
+                                          key={af.id}
+                                          onClick={() => handleSelecionarAulaAtiva(af.id)}
+                                          className="text-[11px] text-slate-300 hover:text-sky-300 truncate cursor-pointer transition-colors"
+                                          title={`Clique para vincular Aula ${afNum} - ${af.titulo}`}
+                                        >
+                                          {idxAf === 0 ? 'Seguinte:' : 'Depois:'} <strong className="text-white">Aula {afNum}</strong> - {afClean || af.titulo}
+                                        </p>
+                                      );
+                                    })}
+                                  </div>
+                                  {tlMateriaAtiva.aulasFuturas[0] && (
+                                    <TopicosAulaVisualizador
+                                      aula={tlMateriaAtiva.aulasFuturas[0]}
+                                      materiaId={materiaAtiva.id}
+                                      variante="compacta"
+                                      permitirConclusao={false}
+                                      onEditarTopicos={() => setAulaParaEditarTopicos({ materia: materiaAtiva, aula: tlMateriaAtiva.aulasFuturas[0] })}
+                                    />
+                                  )}
+                                </div>
+                              ) : (
+                                <p className="text-[11px] text-slate-500 italic">Última aula do edital selecionada.</p>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+
+                {/* CRONÔMETRO SINCRONIZADO EM TEMPO REAL DIRETO NA ABA (MACBOOK <-> SMARTPHONE) */}
+                <div ref={cronometroCardRef} className="bg-[#0C0E12] border border-[#C5A059]/30 rounded-xl p-4 space-y-3 shadow-inner" id="inline-live-timer-panel">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2.5 h-2.5 rounded-full ${rodando ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`} />
+                      <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-[#C5A059]">
+                        {rodando ? 'Cronômetro Sincronizado em Execução' : 'Cronômetro Pronto / Pausado'}
+                      </span>
                     </div>
-                  );
-                })()}
 
-                <p className="text-[10px] text-[#64748B] flex items-center gap-1.5 leading-normal">
-                  <BookOpen size={12} className="text-[#C5A059]" />
-                  Ligar o timer a uma aula específica ajudará o sistema a recalcular seu índice de acertos e horas consolidadas por assunto estudado.
-                </p>
-              </div>
+                    <div className="flex space-x-1 bg-[#0F172A] p-1 rounded-lg border border-[#1E293B]" id="inline-timer-mode-toggle">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTimerMode(false)}
+                        className={`px-3 py-1.5 min-h-[44px] sm:min-h-0 sm:px-2.5 sm:py-1 rounded text-[11px] font-semibold transition-all cursor-pointer ${!modoRegressivo ? 'bg-[#1E293B] text-[#C5A059] font-bold shadow' : 'text-[#94A3B8] hover:text-[#E2E8F0]'}`}
+                      >
+                        Livre
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTimerMode(true)}
+                        className={`px-3 py-1.5 min-h-[44px] sm:min-h-0 sm:px-2.5 sm:py-1 rounded text-[11px] font-semibold transition-all cursor-pointer ${modoRegressivo ? 'bg-[#1E293B] text-[#C5A059] font-bold shadow' : 'text-[#94A3B8] hover:text-[#E2E8F0]'}`}
+                      >
+                        Alvo ({targetMinutos}m)
+                      </button>
+                    </div>
+                  </div>
 
-              {/* Botão de Destaque Iniciar/Retomar Foco */}
-              <div className="flex justify-center pt-2">
-                <button
-                  type="button"
-                  onClick={() => setMostrarModalFoco(true)}
-                  className="w-full py-4 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-extrabold rounded text-sm tracking-wider uppercase flex items-center justify-center gap-2.5 transition-all duration-300 hover:scale-[1.01] active:scale-[0.99] cursor-pointer shadow-lg shadow-[#C5A059]/10"
-                >
-                  <Play size={16} fill="black" />
-                  {segundos > 0 || rodando ? 'Retomar Foco Ativo' : 'Iniciar Foco de Estudos'}
-                </button>
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 py-1">
+                    <div className="text-3xl sm:text-4xl xl:text-5xl font-bold font-mono tracking-wider text-[#C5A059] bg-[#0F172A] px-3 sm:px-5 py-2.5 rounded-xl border border-[#C5A059]/30 text-center w-full sm:w-auto min-w-0 sm:min-w-[190px]">
+                      {formatarTempo(segundos)}
+                    </div>
+
+                    <div className="flex flex-wrap sm:flex-nowrap items-center justify-center sm:justify-end gap-1.5 w-full sm:w-auto">
+                      <button
+                        type="button"
+                        onClick={handleResetCronometro}
+                        className="p-3 min-w-[44px] min-h-[44px] bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-rose-400 border border-[#2D3748] rounded-xl transition-all cursor-pointer active:scale-95 flex items-center justify-center shrink-0"
+                        aria-label="Zerar cronômetro e gabarito"
+                        title="Zerar cronômetro e gabarito"
+                      >
+                        <RotateCcw size={18} />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleTogglePlay}
+                        className={`px-4 py-3 min-h-[44px] rounded-xl font-extrabold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer shadow-lg text-xs uppercase tracking-wider flex-1 sm:flex-initial whitespace-nowrap ${rodando ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-600/20' : 'bg-[#C5A059] hover:bg-[#C5A059]/90 text-black shadow-[#C5A059]/20'}`}
+                      >
+                        {rodando ? (
+                          <>
+                            <Pause size={16} /> Pausar Foco
+                          </>
+                        ) : (
+                          <>
+                            <Play size={16} fill="currentColor" /> {segundos > 0 ? 'Retomar Foco' : 'Iniciar Foco'}
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleConcluirSessaoEstudo}
+                        disabled={segundos === 0 && !modoRegressivo}
+                        className="px-3.5 py-3 min-h-[44px] bg-sky-600 hover:bg-sky-500 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer active:scale-95 shadow-lg shadow-sky-600/20 uppercase tracking-wider whitespace-nowrap"
+                      >
+                        <CheckSquare size={16} /> Salvar
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMostrarModalFoco(true);
+                          localStorage.setItem('superestrategico_timer_modal_open', 'true');
+                          triggerDebouncedSync('timer');
+                        }}
+                        className="px-3 py-3 min-h-[44px] bg-[#1E293B] hover:bg-[#2D3748] text-[#C5A059] border border-[#C5A059]/30 rounded-xl font-mono font-bold text-[11px] uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap"
+                        title="Abrir Modo Foco em Tela Cheia"
+                      >
+                        Tela Cheia ⛶
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between text-[11px] font-mono text-[#94A3B8] pt-2 border-t border-[#1E293B]/60">
+                    <span>Início: <strong className="text-white">{horaInicio || '--:--:--'}</strong></span>
+                    {horaFim ? (
+                      <span>Pausa: <strong className="text-white">{horaFim}</strong></span>
+                    ) : (
+                      timestampInicio && (
+                        <span>Decorrido: <strong className="text-sky-300">{formatarTempo(Math.max(0, Math.floor((Date.now() - timestampInicio) / 1000)))}</strong></span>
+                      )
+                    )}
+                  </div>
+                </div>
+
               </div>
 
             </div>
 
-          </div>
+            {/* Lateral de Estrutura do Ciclo & Cronograma Diário (17 Disciplinas) */}
+            <div className="bg-[#0F172A] border border-[#1E293B] rounded p-4 sm:p-5 shadow-sm flex flex-col justify-between w-full min-w-0 overflow-hidden" id="cycle-flowchart-panel">
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-3 mb-3">
+                  <h4 className="text-sm font-display font-medium uppercase tracking-widest text-[#E2E8F0] flex items-center gap-2">
+                    <ClipboardList size={16} className="text-[#C5A059]" />
+                    Cronograma & Ciclo ({cicloSeguro.itens.length} Disciplinas)
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={handleSincronizarComCronograma}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#1E293B] hover:bg-[#2D3748] text-[#C5A059] border border-[#C5A059]/30 text-[10px] font-mono font-bold uppercase tracking-wider transition-all cursor-pointer"
+                    title="Sincronizar ordem e tempos de hoje com o Cronograma Semanal (/cronograma)"
+                  >
+                    <RefreshCw size={11} /> Sincronizar /cronograma
+                  </button>
+                </div>
 
-          {/* Lateral de Estrutura do Ciclo */}
-          <div className="bg-[#0F172A] border border-[#1E293B] rounded p-6 shadow-sm flex flex-col justify-between animate-editorial-node" id="cycle-flowchart-panel">
-            <div>
-              <h4 className="text-sm font-display font-medium uppercase tracking-widest text-[#E2E8F0] mb-4 flex items-center gap-2 border-b border-[#1E293B] pb-3">
-                <ClipboardList size={16} className="text-[#C5A059]" />
-                Estrutura Completa de Ciclo
-              </h4>
-              <p className="text-xs text-[#94A3B8] mb-4">Siga a ordem sequencial de estudos recomendada para fechar o edital com eficiência:</p>
-
-              <div className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1" id="cycle-steps-list">
-                {ciclo.itens.map((item, index) => {
-                  const itemMat = materias.find(m => m.id === item.materiaId) || materias[0];
-                  const isAtivo = index === ciclo.itemAtualIndice;
-                  const itemMinutosSeguros = (Number.isFinite(item.tempoMinutos) && item.tempoMinutos > 0)
-                    ? Math.round(item.tempoMinutos)
-                    : 90;
+                {(() => {
+                  const hojeStr = getHojeBrasiliaStr();
+                  let minEstudadosHoje = historico
+                    .filter(h => formatarDataBrasilia(h.data) === hojeStr)
+                    .reduce((acc, cur) => acc + (cur.duracaoMinutos || 0), 0);
+                  try {
+                    const simsRaw = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_simulados') : null;
+                    if (simsRaw) {
+                      const sims = JSON.parse(simsRaw);
+                      if (Array.isArray(sims)) {
+                        sims.forEach(s => {
+                          if (s && s.realizado !== false && formatarDataBrasilia(s.data) === hojeStr) {
+                            minEstudadosHoje += Math.max(0, Number(s.tempoGastoMinutos ?? s.duracaoMinutos) || 0);
+                          }
+                        });
+                      }
+                    }
+                    const redsRaw = typeof window !== 'undefined' ? localStorage.getItem('superestrategico_redacoes_historico') : null;
+                    if (redsRaw) {
+                      const reds = JSON.parse(redsRaw);
+                      if (Array.isArray(reds)) {
+                        reds.forEach(r => {
+                          const dRed = r?.dataCriacao || r?.data;
+                          if (r && dRed && formatarDataBrasilia(dRed) === hojeStr) {
+                            minEstudadosHoje += Math.max(0, Number(r.tempoGastoMinutos) || 0);
+                          }
+                        });
+                      }
+                    }
+                  } catch {
+                    // fallback
+                  }
+                  const metaDia = infoPlanejamentoHoje.metaMinutosHoje || 240;
 
                   return (
-                    <div 
-                      key={item.id}
-                      onClick={() => onSalvarCiclo({ ...ciclo, itemAtualIndice: index })}
-                      className={`p-3 rounded-sm border flex justify-between items-center cursor-pointer transition-all ${isAtivo ? 'border-[#C5A059] bg-[#1E293B]/40' : 'border-[#1E293B]/50 bg-[#0C0E12]/50 hover:bg-[#1E293B]/30'}`}
-                    >
-                      <div className="flex items-center space-x-3">
-                        <span 
-                          className={`w-7 h-7 rounded flex items-center justify-center font-bold font-mono text-xs ${isAtivo ? 'bg-[#C5A059] text-black' : 'bg-[#1E293B] text-[#94A3B8] border border-[#2D3748]'}`}
-                        >
-                          {item.Ordem}
-                        </span>
-                        <div>
-                          <h5 className="text-xs font-bold text-white">{itemMat?.nome || 'Matéria'}</h5>
-                          <span className="text-[10px] text-[#64748B] font-mono">Duração: {itemMinutosSeguros}m ({Math.round(itemMinutosSeguros / 60)}h)</span>
+                    <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="text-slate-300 flex items-center gap-1.5">
+                        <Calendar size={12} className="text-[#C5A059]" />
+                        Hoje: <strong className="text-white">{infoPlanejamentoHoje.diaNome}</strong>
+                      </span>
+                      <span className="text-slate-400">
+                        Meta Diária: <strong className="text-[#C5A059]">{Math.floor(metaDia / 60)}h{metaDia % 60 > 0 ? `${metaDia % 60}m` : ''}</strong> ({minEstudadosHoje}m feitos)
+                      </span>
+                    </div>
+                  );
+                })()}
+
+                <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1" id="cycle-steps-list">
+                  {cicloSeguro.itens.map((item, index) => {
+                    const itemMat = materias.find(m => m.id === item.materiaId) || materias[0];
+                    const isAtivo = index === cicloSeguro.itemAtualIndice;
+                    const itemMinutosSeguros = (Number.isFinite(item.tempoMinutos) && item.tempoMinutos > 0)
+                      ? Math.round(item.tempoMinutos)
+                      : (infoPlanejamentoHoje.temposDiarios[item.materiaId] || 90);
+                    const tlItem = itemMat ? obterLinhaDoTempoAulas(itemMat, historico) : null;
+                    const hojeStrItem = getHojeBrasiliaStr();
+                    const minHojeMateria = historico
+                      .filter(h => casarMateriaLog(itemMat, h.materiaId) && formatarDataBrasilia(h.data) === hojeStrItem)
+                      .reduce((acc, cur) => acc + (cur.duracaoMinutos || (cur as any).tempoEstudoMinutos || 0), 0);
+
+                    return (
+                      <div 
+                        key={item.id}
+                        onClick={() => handleSelecionarItemCiclo(index)}
+                        className={`p-3 rounded-sm border flex flex-col gap-2 cursor-pointer transition-all ${isAtivo ? 'border-[#C5A059] bg-[#1E293B]/50 shadow-sm' : 'border-[#1E293B]/60 bg-[#0C0E12]/60 hover:bg-[#1E293B]/30'}`}
+                      >
+                        <div className="flex justify-between items-center gap-2">
+                          <div className="flex items-center space-x-2.5 min-w-0">
+                            <span 
+                              className={`w-6 h-6 rounded flex items-center justify-center font-bold font-mono text-[11px] shrink-0 ${isAtivo ? 'bg-[#C5A059] text-black' : 'bg-[#1E293B] text-[#94A3B8] border border-[#2D3748]'}`}
+                            >
+                              {item.Ordem}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded text-white shrink-0" style={{ backgroundColor: itemMat?.cor || '#3b82f6' }}>
+                                  {itemMat?.sigla || 'TCU'}
+                                </span>
+                                <h5 className="text-xs font-bold text-white truncate">{itemMat?.nome || 'Matéria'}</h5>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#94A3B8] font-mono mt-0.5">
+                                <span>Meta: <strong className="text-[#C5A059]">{itemMinutosSeguros}m</strong></span>
+                                {minHojeMateria > 0 && (
+                                  <span className="text-emerald-400">· Hoje: {minHojeMateria}m</span>
+                                )}
+                                {tlItem && (
+                                  <span>· Aulas: <strong className="text-slate-200">{tlItem.totalEstudadas}/{tlItem.totalAulas}</strong> ({tlItem.totalConcluidas} concl.)</span>
+                                )}
+                                {tlItem && tlItem.totalTopicos > 0 && (
+                                  <span>· Tópicos: <strong className="text-[#C5A059]">{tlItem.topicosConcluidos}/{tlItem.totalTopicos}</strong> ({tlItem.percentualTopicos}%)</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          
+                          {isAtivo ? (
+                            <span className="bg-[#C5A059]/20 text-[#C5A059] text-[9px] font-mono tracking-widest uppercase border border-[#C5A059]/30 px-2 py-0.5 rounded-sm shrink-0">
+                              ATIVO AGORA
+                            </span>
+                          ) : minHojeMateria >= itemMinutosSeguros ? (
+                            <span className="bg-emerald-500/15 text-emerald-400 text-[9px] font-mono tracking-widest uppercase border border-emerald-500/30 px-1.5 py-0.5 rounded-sm shrink-0">
+                              FEITO HOJE
+                            </span>
+                          ) : (
+                            <span 
+                              className="w-2.5 h-2.5 rounded-full shrink-0" 
+                              style={{ backgroundColor: itemMat?.cor }}
+                            />
+                          )}
                         </div>
+
+                        {tlItem && (
+                          <div className="bg-[#0F172A]/90 border border-[#1E293B]/80 rounded px-2.5 py-1.5 text-[10px] font-mono space-y-1">
+                            <div className="flex items-center justify-between gap-2 truncate">
+                              <span className="text-emerald-400 shrink-0">✓ Estudada Ant.:</span>
+                              <div className="flex items-center gap-1.5 truncate">
+                                <span className="text-slate-300 truncate">
+                                  {tlItem.ultimaAulaEstudada
+                                    ? `Aula ${tlItem.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} (${tlItem.ultimaAulaEstudada.aula.titulo})`
+                                    : 'Nenhuma (iniciando Aula 00)'}
+                                </span>
+                                {tlItem.ultimaAulaEstudada?.aula?.topicos && tlItem.ultimaAulaEstudada.aula.topicos.length > 0 && (
+                                  <span className="text-[9px] bg-emerald-500/15 text-emerald-400 px-1 py-0.2 rounded border border-emerald-500/25 shrink-0">
+                                    {tlItem.ultimaAulaEstudada.aula.topicos.length} tópicos
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 truncate">
+                              <span className="text-[#C5A059] font-bold shrink-0">🎯 Aula Atual:</span>
+                              <div className="flex items-center gap-1.5 truncate">
+                                <span className="text-white font-semibold truncate">
+                                  {tlItem.aulaAtual
+                                    ? `Aula ${tlItem.aulaAtual.numero.toString().padStart(2, '0')} - ${tlItem.aulaAtual.titulo}`
+                                    : 'Edital Concluído'}
+                                </span>
+                                {tlItem.aulaAtual?.topicos && tlItem.aulaAtual.topicos.length > 0 && (
+                                  <span className="text-[9px] bg-[#C5A059]/15 text-[#C5A059] px-1 py-0.2 rounded border border-[#C5A059]/30 shrink-0">
+                                    {tlItem.aulaAtual.topicos.filter(t => t.concluido).length}/{tlItem.aulaAtual.topicos.length} tópicos
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 truncate">
+                              <span className="text-sky-400 shrink-0">⏭ Próx. Futura:</span>
+                              <div className="flex items-center gap-1.5 truncate">
+                                <span className="text-slate-400 truncate">
+                                  {tlItem.proximaAulaFutura
+                                    ? `Aula ${tlItem.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${tlItem.proximaAulaFutura.titulo}`
+                                    : 'Última aula da disciplina'}
+                                </span>
+                                {tlItem.proximaAulaFutura?.topicos && tlItem.proximaAulaFutura.topicos.length > 0 && (
+                                  <span className="text-[9px] bg-sky-500/15 text-sky-400 px-1 py-0.2 rounded border border-sky-500/25 shrink-0">
+                                    {tlItem.proximaAulaFutura.topicos.length} tópicos
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
-                      
-                      {isAtivo ? (
-                        <span className="bg-[#C5A059]/20 text-[#C5A059] text-[9px] font-mono tracking-widest uppercase border border-[#C5A059]/30 px-2 py-0.5 rounded-sm">
-                          ATIVO AGORA
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="mt-4 bg-[#0C0E12] rounded p-3.5 border border-[#1E293B] flex gap-2.5 text-[11px] text-[#94A3B8]" id="cycle-tip-box">
+                <Sparkles size={16} className="text-[#C5A059] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold text-[#C5A059] uppercase tracking-wider block mb-0.5">Regra de Ouro do Auditor</span>
+                  <p className="font-normal leading-normal">As 17 disciplinas acima seguem as metas diárias do seu Cronograma Semanal. Clique em qualquer matéria para alternar o foco ou iniciar a próxima aula da fila.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* GABARITO EM TEMPO REAL MULTI-AULAS VISÍVEL DIRETAMENTE NA ABA CICLO (TOUCHSCREEN SMARTPHONE & MACBOOK) */}
+          <div className="w-full bg-[#0F172A] border border-[#1E293B] rounded-xl p-4 md:p-6 shadow-lg space-y-4" id="inline-row-gabarito">
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+              <div>
+                <h4 className="text-sm font-display font-bold text-white flex items-center gap-2">
+                  <CheckSquare size={16} className="text-[#C5A059]" />
+                  Gabarito em Tempo Real Multi-Aulas (Sincronizado MacBook ↔ Smartphone)
+                </h4>
+                <p className="text-[11px] text-[#64748B]">
+                  Toque nas questões certas ou erradas no Smartphone ou no MacBook — a marcação é espelhada instantaneamente sem interromper o cronômetro.
+                </p>
+              </div>
+              
+              <div className="flex flex-wrap gap-2 w-full sm:w-auto justify-end">
+                <button
+                  type="button"
+                  onClick={handleToggleLimiteQuestoes}
+                  className="min-h-[34px] sm:min-h-0 bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-[#C5A059] px-3 py-1.5 rounded-lg text-xs sm:text-[10px] font-bold font-mono border border-[#2D3748] transition-colors cursor-pointer touch-manipulation active:scale-95"
+                >
+                  Limite: {limiteQuestoes} Q
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearGabarito}
+                  className="min-h-[34px] sm:min-h-0 bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-rose-400 px-3 py-1.5 rounded-lg text-xs sm:text-[10px] font-bold font-mono border border-[#2D3748] transition-colors cursor-pointer touch-manipulation active:scale-95"
+                  title="Limpar gabarito da aula ativa"
+                >
+                  Limpar Aula
+                </button>
+                {aulasFocoIds.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleClearTodosGabaritos}
+                    className="min-h-[34px] sm:min-h-0 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 px-3 py-1.5 rounded-lg text-xs sm:text-[10px] font-bold font-mono border border-rose-500/30 transition-colors cursor-pointer touch-manipulation active:scale-95"
+                    title="Limpar todas as aulas do bloco"
+                  >
+                    Limpar Todas
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Seletor de Aulas Ativas no Bloco */}
+            <div className="bg-[#0C0E12] p-3 rounded-lg border border-[#1E293B] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B]/50 pb-2">
+                <span className="text-[10px] font-mono font-bold text-[#C5A059] uppercase tracking-wider flex items-center gap-1.5">
+                  <span>Aulas no Bloco:</span>
+                  <strong className="text-white">{aulasFocoIds.length}</strong>
+                </span>
+
+                {(() => {
+                  const aulasNaoIncluidas = (materiaAtiva?.aulas || []).filter(a => !aulasFocoIds.includes(a.id));
+                  if (aulasNaoIncluidas.length === 0) return null;
+                  return (
+                    <div className="flex items-center gap-1.5 min-w-0 max-w-full">
+                      <select
+                        defaultValue=""
+                        aria-label="Incluir outra aula no bloco de foco"
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            handleAdicionarAulaAoFoco(e.target.value);
+                            e.target.value = '';
+                          }
+                        }}
+                        className="max-w-full min-h-[44px] sm:min-h-0 bg-[#1E293B] border border-[#2D3748] rounded px-2 py-1 text-base sm:text-[11px] text-[#E2E8F0] outline-none font-sans cursor-pointer focus:border-[#C5A059]"
+                      >
+                        <option value="" disabled>+ Incluir Outra Aula ao Foco...</option>
+                        {aulasNaoIncluidas.map(a => (
+                          <option key={a.id} value={a.id} className="bg-[#0F172A] text-white">
+                            + Aula {a.numero.toString().padStart(2, '0')} - {a.titulo}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                {aulasFocoIds.map((idAula) => {
+                  const aulaObj = materiaAtiva?.aulas?.find(a => a.id === idAula);
+                  const gab = gabaritoAulas[idAula] || {
+                    acertos: idAula === aulaSelecionadaId ? acertosMarcados : [],
+                    erros: idAula === aulaSelecionadaId ? errosMarcados : []
+                  };
+                  const totalQ = gab.acertos.length + gab.erros.length;
+                  const isAtiva = idAula === aulaGabaritoAtivaId;
+
+                  return (
+                    <div
+                      key={`inline-foco-tab-${idAula}`}
+                      className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-mono transition-all ${
+                        isAtiva
+                          ? 'bg-[#1E293B] border-[#C5A059] shadow-md shadow-[#C5A059]/10'
+                          : 'bg-[#0C0E12]/80 border-[#1E293B] hover:border-[#64748B]/50 hover:bg-[#1E293B]/40'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSelecionarAulaAtiva(idAula)}
+                        className="flex items-center gap-2 cursor-pointer text-left"
+                      >
+                        <span className={`w-2 h-2 rounded-full ${isAtiva ? 'bg-[#C5A059] animate-pulse' : 'bg-slate-600'}`} />
+                        <span className={`font-bold ${isAtiva ? 'text-white' : 'text-slate-300'}`}>
+                          Aula {aulaObj ? aulaObj.numero.toString().padStart(2, '0') : '??'}
                         </span>
-                      ) : (
-                        <span 
-                          className="w-2.5 h-2.5 rounded-full" 
-                          style={{ backgroundColor: itemMat?.cor }}
-                        />
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#0C0E12] border border-[#1E293B]">
+                          <strong className="text-emerald-400">+{gab.acertos.length}</strong> / <strong className="text-rose-400">-{gab.erros.length}</strong>
+                          {totalQ > 0 && <span className="text-slate-400 ml-1">({totalQ}Q)</span>}
+                        </span>
+                      </button>
+
+                      {aulasFocoIds.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoverAulaDoFoco(idAula);
+                          }}
+                          className="min-w-[28px] min-h-[28px] flex items-center justify-center text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 p-1 rounded transition-colors touch-manipulation active:scale-90"
+                          title="Remover aula deste bloco"
+                        >
+                          <X size={13} />
+                        </button>
                       )}
                     </div>
                   );
                 })}
               </div>
+
+              {(() => {
+                let somaQ = 0;
+                let somaAc = 0;
+                let somaErr = 0;
+                aulasFocoIds.forEach(idAula => {
+                  const gab = gabaritoAulas[idAula] || {
+                    acertos: idAula === aulaSelecionadaId ? acertosMarcados : [],
+                    erros: idAula === aulaSelecionadaId ? errosMarcados : []
+                  };
+                  somaAc += gab.acertos.length;
+                  somaErr += gab.erros.length;
+                  somaQ += gab.acertos.length + gab.erros.length;
+                });
+                const pctGeral = somaQ > 0 ? Math.round((somaAc / somaQ) * 100) : 0;
+                const aulaAtivaObj = materiaAtiva?.aulas?.find(a => a.id === aulaGabaritoAtivaId);
+
+                return (
+                  <div className="flex flex-wrap items-center justify-between text-[11px] font-mono text-slate-400 pt-1 border-t border-[#1E293B]/40">
+                    <span>
+                      Preenchendo agora: <strong className="text-[#C5A059]">Aula {aulaAtivaObj?.numero.toString().padStart(2, '0')} - {(aulaAtivaObj?.titulo || '').replace(new RegExp(`^((?:Aula\\s*0?${aulaAtivaObj?.numero}|Aula\\s*\\d+)\\s*[-–:]\\s*)+`, 'i'), '').trim() || aulaAtivaObj?.titulo}</strong>
+                    </span>
+                    <span>
+                      Total Geral da Sessão: <strong className="text-white">{somaQ} Q</strong> (<strong className="text-emerald-400">+{somaAc}</strong> / <strong className="text-rose-400">-{somaErr}</strong> {somaQ > 0 ? `· ${pctGeral}%` : ''})
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
 
-            <div className="mt-6 bg-[#0C0E12] rounded p-4 border border-[#1E293B] flex gap-2.5 text-[11px] text-[#94A3B8]" id="cycle-tip-box">
-              <Sparkles size={16} className="text-[#C5A059] shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold text-[#C5A059] uppercase tracking-wider block mb-1">Regra de Ouro do Auditor</span>
-                <p className="font-normal leading-normal">Se o ciclo atual sugerir uma matéria que você já domina, não pule o ciclo: aproveite os 90 minutos para fazer baterias de questões avançadas ou simulados rápidos em vez de revisitar a teoria!</p>
-              </div>
-            </div>
+            {/* Registradoras Touchscreen de Acertos e Erros por Tópico da Aula Ativa (Requisito 3 / 3.1) */}
+            {renderRegistradoraQuestoesPorTopico(false)}
           </div>
         </div>
       )}
@@ -1092,34 +2746,34 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4" id="analytics-overview-row">
             
             <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded hover:border-[#C5A059]/30 transition-all">
-              <span className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-widest block mb-1">Sessões Totais do Ciclo</span>
+              <span className="text-[10px] font-mono font-bold text-[#94A3B8] uppercase tracking-widest block mb-1">Sessões Totais do Ciclo</span>
               <div className="flex items-baseline gap-2.5 mt-2">
-                <h3 className="text-3xl font-bold font-display text-[#C5A059]">{historico.length}</h3>
+                <p className="text-3xl font-bold font-display text-[#C5A059]">{historico.filter(isLogTcuLocal).length}</p>
                 <span className="text-xs text-[#94A3B8] font-mono">blocos concluídos</span>
               </div>
-              <p className="text-[11px] text-[#64748B] leading-relaxed mt-2 font-mono">
-                Soma cumulativa de logins em todas as 17 disciplinas.
+              <p className="text-[11px] text-[#94A3B8] leading-relaxed mt-2 font-mono">
+                Soma cumulativa de sessões em todas as 17 disciplinas.
               </p>
             </div>
 
             <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded hover:border-[#C5A059]/30 transition-all">
-              <span className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-widest block mb-1">Ciclo Cumulativo do Edital</span>
+              <span className="text-[10px] font-mono font-bold text-[#94A3B8] uppercase tracking-widest block mb-1">Ciclo Cumulativo do Edital</span>
               <div className="flex items-baseline gap-2.5 mt-2">
-                <h3 className="text-3xl font-bold font-display text-[#C5A059]">{vezesEditalCiclado}x</h3>
+                <p className="text-3xl font-bold font-display text-[#C5A059]">{vezesEditalCiclado}x</p>
                 <span className="text-xs text-[#94A3B8] font-mono">ciclos completos</span>
               </div>
-              <p className="text-[11px] text-[#64748B] leading-relaxed mt-2 font-mono">
+              <p className="text-[11px] text-[#94A3B8] leading-relaxed mt-2 font-mono">
                 Número de vezes que todas as disciplinas foram totalmente cicladas.
               </p>
             </div>
 
             <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded hover:border-[#C5A059]/30 transition-all">
-              <span className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-widest block mb-1">Meta Regulatória TCU</span>
+              <span className="text-[10px] font-mono font-bold text-[#94A3B8] uppercase tracking-widest block mb-1">Meta Regulatória TCU</span>
               <div className="flex items-baseline gap-2.5 mt-2">
-                <h3 className="text-3xl font-bold font-display text-emerald-400">90% - 95%</h3>
+                <p className="text-3xl font-bold font-display text-emerald-400">90% - 95%</p>
                 <span className="text-xs text-[#94A3B8] font-mono">de acertos</span>
               </div>
-              <p className="text-[11px] text-[#64748B] leading-relaxed mt-2 font-mono">
+              <p className="text-[11px] text-[#94A3B8] leading-relaxed mt-2 font-mono">
                 Nível mínimo recomendado para disputar o topo da classificação (ajustável por disciplina).
               </p>
             </div>
@@ -1139,28 +2793,47 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                   Clique sobre qualquer matéria para inspecionar seus ciclos individuais e taxas de assertividade nas questões.
                 </p>
 
-                <div className="space-y-1.5 max-h-[460px] overflow-y-auto pr-1" id="materia-picker-list">
+                <div className="space-y-1.5 max-h-[580px] overflow-y-auto pr-1" id="materia-picker-list">
                   {materias.map(m => {
-                    const logsM = historico.filter(x => x.materiaId === m.id);
-                    const ciclosCount = m.aulas.length > 0
-                      ? Math.min(...m.aulas.map(aula => logsM.filter(h => h.aulaId === aula.id).length))
-                      : 0;
+                    const logsM = historico.filter(x => isLogTcuLocal(x) && casarMateriaLog(m, x.materiaId));
+                    const ciclosCount = calcularCiclosMateriaCanonico(m, logsM);
                     const isSelected = m.id === materiaAnaliticaId;
+                    const tlM = obterLinhaDoTempoAulas(m, historico);
+                    const minDiaM = infoPlanejamentoHoje.temposDiarios[m.id] || 90;
 
                     return (
                       <div
                         key={m.id}
                         onClick={() => setMateriaAnaliticaId(m.id)}
-                        className={`p-2.5 rounded flex items-center justify-between cursor-pointer border transition-all ${isSelected ? 'bg-[#1E293B] border-[#C5A059] text-white font-bold shadow-md' : 'bg-[#0F172A] border-[#1E293B] hover:bg-[#1E293B]/45 text-slate-300'}`}
+                        className={`p-2.5 rounded flex flex-col gap-1.5 cursor-pointer border transition-all ${isSelected ? 'bg-[#1E293B] border-[#C5A059] text-white shadow-md' : 'bg-[#0F172A] border-[#1E293B] hover:bg-[#1E293B]/45 text-slate-300'}`}
                       >
-                        <div className="flex items-center gap-2">
-                          <span className="w-2 h-2 rounded-full" style={{ backgroundColor: m.cor }} />
-                          <span className="text-[11px] font-mono font-semibold text-slate-400">[{m.sigla}]</span>
-                          <span className="text-xs truncate max-w-[125px]">{m.nome}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: m.cor }} />
+                            <span className="text-[11px] font-mono font-semibold text-slate-400 shrink-0">[{m.sigla}]</span>
+                            <span className="text-xs font-bold truncate">{m.nome}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="font-mono text-[10px] text-slate-400 bg-[#0C0E12] px-1.5 py-0.5 rounded border border-[#1E293B]">
+                              {minDiaM}m/dia
+                            </span>
+                            <span className="font-mono text-[10px] font-bold bg-[#0C0E12] px-2 py-0.5 rounded text-[#C5A059]" title={`${ciclosCount} ciclos completados nesta matéria`}>
+                              {ciclosCount}x
+                            </span>
+                          </div>
                         </div>
-                        <span className="font-mono text-[10px] font-bold bg-[#0C0E12] px-2 py-0.5 rounded text-[#C5A059]" title={`${ciclosCount} ciclos completados nesta matéria`}>
-                          {ciclosCount}x
-                        </span>
+
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-slate-400 pl-4">
+                          <span>
+                            Estudadas: <strong className="text-emerald-400">{tlM.totalEstudadas}/{tlM.totalAulas}</strong>
+                          </span>
+                          <span className="truncate">
+                            Atual: <strong className="text-[#C5A059]">{tlM.aulaAtual ? `Aula ${tlM.aulaAtual.numero.toString().padStart(2, '0')}` : 'Concl.'}</strong>
+                            {tlM.proximaAulaFutura && (
+                              <span className="text-sky-400"> → Aula {tlM.proximaAulaFutura.numero.toString().padStart(2, '0')}</span>
+                            )}
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
@@ -1169,10 +2842,10 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
             </div>
 
             {/* LADO DIREITO: DETALHAMENTO & TABELA DOS CICLOS DA DISCIPLINA SELECIONADA */}
-            <div className="lg:col-span-2 bg-[#0F172A] border border-[#1E293B] p-6 rounded" id="analytics-materia-detail">
+            <div className="lg:col-span-2 bg-[#0F172A] border border-[#1E293B] p-3.5 sm:p-6 min-w-0 rounded space-y-6" id="analytics-materia-detail">
               
               {/* CABEÇALHO DO DETALHAMENTO */}
-              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 pb-4 border-b border-[#1E293B] mb-5">
+              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 pb-4 border-b border-[#1E293B]">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2.5">
                     <span className="px-2 py-0.5 rounded text-[10px] font-mono font-black text-white" style={{ backgroundColor: materiaAnaliticaObjeto.cor }}>
@@ -1180,15 +2853,22 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                     </span>
                     <h3 className="text-lg font-display font-semibold text-white">{materiaAnaliticaObjeto.nome}</h3>
                   </div>
-                  <p className="text-xs text-[#94A3B8]">Histórico de progresso individualizado por ciclo estudado</p>
+                  <p className="text-xs text-[#94A3B8]">
+                    Cronograma de aulas estudadas anteriormente, meta atual e sequência de próximas aulas futuras
+                  </p>
                 </div>
 
-                <div className="bg-[#0C0E12] border border-[#1E293B] p-2 rounded flex gap-4 text-xs font-mono shrink-0">
+                <div className="bg-[#0C0E12] border border-[#1E293B] p-2 rounded w-full grid grid-cols-3 sm:flex gap-2 sm:gap-4 shrink-0 sm:w-auto text-xs font-mono">
+                  <div className="text-center">
+                    <span className="text-[9px] text-[#64748B] block">META HOJE (/CRONOGRAMA)</span>
+                    <span className="text-[#C5A059] font-bold">{infoPlanejamentoHoje.temposDiarios[materiaAnaliticaObjeto.id] || 90} min</span>
+                  </div>
+                  <div className="hidden sm:block border-r border-[#1E293B]/60" />
                   <div className="text-center">
                     <span className="text-[9px] text-[#64748B] block">META BANCA</span>
                     <span className="text-white font-bold">{obterMetaMateria(materiaAnaliticaObjeto)}% acertos</span>
                   </div>
-                  <div className="border-r border-[#1E293B]/60" />
+                  <div className="hidden sm:block border-r border-[#1E293B]/60" />
                   <div className="text-center">
                     <span className="text-[9px] text-[#64748B] block">CONTAGEM CICLOS</span>
                     <span className="text-[#C5A059] font-bold">{ciclosMateria} ciclos</span>
@@ -1196,65 +2876,278 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                 </div>
               </div>
 
+              {/* CRONOGRAMA COMPLETO DE AULAS DA DISCIPLINA (SEMPRE VISÍVEL MESMO COM 0 CICLOS) */}
+              {(() => {
+                const tlAnalitica = obterLinhaDoTempoAulas(materiaAnaliticaObjeto, historico);
+                const totalAulas = tlAnalitica.totalAulas;
+                const aulasEstudadasCount = tlAnalitica.totalEstudadas;
+                const aulasConcluidasCount = tlAnalitica.totalConcluidas;
+                const pctCobertura = totalAulas > 0 ? Math.round((aulasEstudadasCount / totalAulas) * 100) : 0;
+                const totalPaginasLidas = materiaAnaliticaObjeto.aulas.reduce((acc, a) => acc + (a.paginasLidas || 0), 0);
+                const totalPaginas = materiaAnaliticaObjeto.aulas.reduce((acc, a) => acc + (a.paginasTotais || 0), 0);
+                const metaMinDia = infoPlanejamentoHoje.temposDiarios[materiaAnaliticaObjeto.id] || 90;
+
+                return (
+                  <div className="space-y-5" id="materia-lesson-schedule-timeline">
+                    {/* Barra de Cobertura Geral: Aulas + Tópicos da Disciplina (Requisito 1) */}
+                    <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                        <span className="text-[#94A3B8] font-bold flex items-center gap-1.5">
+                          <Layers size={13} className="text-[#C5A059]" /> Progresso de Aulas na Disciplina
+                        </span>
+                        <span className="text-white font-bold">
+                          {aulasEstudadasCount}/{totalAulas} aulas iniciadas/estudadas ({pctCobertura}%) · <span className="text-emerald-400">{aulasConcluidasCount} concluídas</span>
+                        </span>
+                      </div>
+                      <div className="w-full bg-[#1E293B] rounded-full h-2 overflow-hidden">
+                        <div 
+                          className="bg-gradient-to-r from-[#C5A059] to-emerald-400 h-2 rounded-full transition-all duration-500"
+                          style={{ width: `${Math.min(100, Math.max(aulasEstudadasCount > 0 ? 4 : 0, pctCobertura))}%` }}
+                        />
+                      </div>
+
+                      {tlAnalitica.totalTopicos > 0 && (
+                        <div className="pt-2 border-t border-[#1E293B]/70 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                            <span className="text-[#94A3B8] font-bold flex items-center gap-1.5">
+                              <CheckCircle2 size={13} className="text-emerald-400" /> Progresso de Tópicos na Disciplina
+                            </span>
+                            <span className="text-white font-bold">
+                              {tlAnalitica.topicosConcluidos}/{tlAnalitica.totalTopicos} tópicos concluídos ({tlAnalitica.percentualTopicos}%) · <span className="text-[#C5A059]">faltam {tlAnalitica.topicosRestantes} tópicos</span>
+                            </span>
+                          </div>
+                          <div className="w-full bg-[#1E293B] rounded-full h-1.5 overflow-hidden">
+                            <div
+                              className="bg-gradient-to-r from-emerald-500 to-[#C5A059] h-1.5 rounded-full transition-all duration-500"
+                              style={{ width: `${Math.min(100, Math.max(tlAnalitica.topicosConcluidos > 0 ? 4 : 0, tlAnalitica.percentualTopicos))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {totalPaginas > 0 && (
+                        <div className="flex items-center justify-between text-[11px] font-mono text-[#64748B] pt-0.5">
+                          <span>Páginas Lidas no Material PDF:</span>
+                          <span className="text-slate-300 font-bold">
+                            {totalPaginasLidas} / {totalPaginas} págs ({Math.round((totalPaginasLidas / totalPaginas) * 100)}%)
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 1. AULAS ESTUDADAS ANTERIORMENTE */}
+                    <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-4 space-y-3" id="previously-studied-lessons-section">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2.5">
+                        <h4 className="text-xs font-mono font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-2">
+                          <CheckCircle2 size={14} /> 1. Aulas Estudadas Anteriormente ({tlAnalitica.aulasEstudadas.length})
+                        </h4>
+                        <span className="text-[10px] font-mono text-slate-400">
+                          Histórico consolidado de aulas concluídas ou em andamento
+                        </span>
+                      </div>
+
+                      {tlAnalitica.aulasEstudadas.length === 0 ? (
+                        <div className="bg-[#0F172A] border border-[#1E293B]/80 rounded p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-semibold text-slate-300">
+                              Nenhuma aula foi estudada anteriormente nesta disciplina ({logsMateriaAnalitica.length} sessões registradas).
+                            </p>
+                            <p className="text-[11px] text-slate-400">
+                              O seu cronograma nesta matéria começa pela <strong className="text-[#C5A059]">Aula {tlAnalitica.aulaAtual?.numero.toString().padStart(2, '0') || '00'}</strong> destacada abaixo.
+                            </p>
+                          </div>
+                          {tlAnalitica.aulaAtual && (
+                            <button
+                              type="button"
+                              onClick={() => handleIniciarFocoMateriaAula(materiaAnaliticaObjeto.id, tlAnalitica.aulaAtual?.id)}
+                              className="px-3 py-1.5 rounded bg-[#C5A059] hover:bg-[#d6b26a] text-black font-mono font-bold text-[10px] uppercase tracking-wider shrink-0 cursor-pointer transition-all"
+                            >
+                              Iniciar 1ª Aula Agora →
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1">
+                          {tlAnalitica.aulasEstudadas.map(resumo => (
+                            <div
+                              key={resumo.aula.id}
+                              className="bg-[#0F172A] border border-emerald-500/25 rounded p-3 flex flex-col gap-2"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                                <div className="space-y-1 min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-mono text-[10px] font-bold">
+                                      Aula {resumo.aula.numero.toString().padStart(2, '0')}
+                                    </span>
+                                    <span className="text-xs font-bold text-white truncate">{resumo.aula.titulo}</span>
+                                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1E293B] text-slate-300">
+                                      {resumo.aula.status}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-400">
+                                    <span>Sessões: <strong className="text-white">{resumo.logsCount}x</strong></span>
+                                    <span>Tempo: <strong className="text-sky-300">{resumo.minutosTotais} min</strong></span>
+                                    <span>
+                                      Questões: <strong className="text-white">{resumo.questoesResolvidas}</strong> (<span className="text-emerald-400">+{resumo.questoesAcertadas}</span> / <span className="text-rose-400">-{resumo.questoesErradas}</span>
+                                      {resumo.aproveitamento !== null ? ` · ${resumo.aproveitamento}%` : ''})
+                                    </span>
+                                    {resumo.ultimaData && (
+                                      <span>Último estudo: <strong className="text-slate-200">{new Date(resumo.ultimaData).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}</strong></span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleIniciarFocoMateriaAula(materiaAnaliticaObjeto.id, resumo.aula.id)}
+                                  className="px-2.5 py-1 rounded bg-[#1E293B] hover:bg-[#2D3748] text-[#C5A059] border border-[#C5A059]/30 font-mono text-[10px] font-bold uppercase tracking-wider shrink-0 cursor-pointer transition-all self-start sm:self-auto"
+                                >
+                                  Revisar no Timer
+                                </button>
+                              </div>
+
+                              <TopicosAulaVisualizador
+                                aula={resumo.aula}
+                                materiaId={materiaAnaliticaObjeto.id}
+                                variante="timeline"
+                                permitirConclusao={false}
+                                onEditarTopicos={() => setAulaParaEditarTopicos({ materia: materiaAnaliticaObjeto, aula: resumo.aula })}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 2. AULA ATUAL / PRÓXIMA META DO CRONOGRAMA */}
+                    {tlAnalitica.aulaAtual && (
+                      <div className="bg-[#0C0E12] border-2 border-[#C5A059]/60 rounded p-4 space-y-3 shadow-md" id="current-target-lesson-section">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2.5">
+                          <h4 className="text-xs font-mono font-bold uppercase tracking-wider text-[#C5A059] flex items-center gap-2">
+                            <BookOpenCheck size={15} /> 2. Aula Atual / Próxima Meta do Cronograma
+                          </h4>
+                          <span className="px-2 py-0.5 rounded bg-[#C5A059]/20 text-[#C5A059] border border-[#C5A059]/40 font-mono text-[10px] font-bold">
+                            Meta Hoje: {metaMinDia} min ({infoPlanejamentoHoje.diaNome})
+                          </span>
+                        </div>
+
+                        <div className="bg-[#0F172A] border border-[#1E293B] rounded p-3.5 flex flex-col gap-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2 py-0.5 rounded bg-[#C5A059] text-black font-mono text-[11px] font-black">
+                                  AULA {tlAnalitica.aulaAtual.numero.toString().padStart(2, '0')}
+                                </span>
+                                <h5 className="text-sm font-bold text-white">{tlAnalitica.aulaAtual.titulo}</h5>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-400 pt-0.5">
+                                <span>Status: <strong className="text-[#C5A059]">{tlAnalitica.aulaAtual.status}</strong></span>
+                                {tlAnalitica.aulaAtual.paginasTotais ? (
+                                  <span>PDF: <strong className="text-white">{tlAnalitica.aulaAtual.paginasLidas || 0}/{tlAnalitica.aulaAtual.paginasTotais} págs</strong></span>
+                                ) : null}
+                                {tlAnalitica.aulaAtualResumo && tlAnalitica.aulaAtualResumo.minutosTotais > 0 && (
+                                  <span>Já estudado nesta aula: <strong className="text-sky-300">{tlAnalitica.aulaAtualResumo.minutosTotais} min</strong></span>
+                                )}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => handleIniciarFocoMateriaAula(materiaAnaliticaObjeto.id, tlAnalitica.aulaAtual?.id)}
+                              className="px-4 py-2.5 rounded-lg bg-[#C5A059] hover:bg-[#d6b26a] text-black font-mono font-extrabold text-xs uppercase tracking-wider shrink-0 cursor-pointer transition-all shadow-md flex items-center gap-1.5"
+                            >
+                              <Play size={13} fill="currentColor" /> Estudar Esta Aula
+                            </button>
+                          </div>
+
+                          <TopicosAulaVisualizador
+                            aula={tlAnalitica.aulaAtual}
+                            materiaId={materiaAnaliticaObjeto.id}
+                            variante="timeline"
+                            destaqueDourado={true}
+                            permitirConclusao={true}
+                            onToggleTopico={(topicoId) => handleToggleTopicoAula(materiaAnaliticaObjeto.id, tlAnalitica.aulaAtual!, topicoId)}
+                            onEditarTopicos={() => setAulaParaEditarTopicos({ materia: materiaAnaliticaObjeto, aula: tlAnalitica.aulaAtual! })}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 3. PRÓXIMAS AULAS FUTURAS NA SEQUÊNCIA DO EDITAL */}
+                    <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-4 space-y-3" id="future-lessons-queue-section">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2.5">
+                        <h4 className="text-xs font-mono font-bold uppercase tracking-wider text-sky-400 flex items-center gap-2">
+                          <Calendar size={14} /> 3. Próximas Aulas Futuras na Sequência ({tlAnalitica.aulasFuturas.length} restantes)
+                        </h4>
+                        <span className="text-[10px] font-mono text-slate-400">
+                          Fila sequencial do edital após a conclusão da Aula {tlAnalitica.aulaAtual?.numero.toString().padStart(2, '0') || '00'}
+                        </span>
+                      </div>
+
+                      {tlAnalitica.aulasFuturas.length === 0 ? (
+                        <p className="text-xs text-slate-400 italic py-2">
+                          Não há outras aulas futuras pendentes após a aula atual nesta disciplina.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-[300px] overflow-y-auto pr-1">
+                          {tlAnalitica.aulasFuturas.map((aulaFut, idxFut) => (
+                            <div
+                              key={aulaFut.id}
+                              className="bg-[#0F172A] border border-[#1E293B] hover:border-sky-500/40 rounded p-2.5 flex flex-col justify-between gap-2 transition-all"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0 space-y-0.5 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/25 shrink-0">
+                                      +{idxFut + 1}ª · Aula {aulaFut.numero.toString().padStart(2, '0')}
+                                    </span>
+                                    <span className="text-xs font-semibold text-slate-200 truncate" title={aulaFut.titulo}>
+                                      {aulaFut.titulo}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleIniciarFocoMateriaAula(materiaAnaliticaObjeto.id, aulaFut.id)}
+                                  className="px-2 py-1 rounded bg-[#1E293B] hover:bg-[#2D3748] text-slate-300 hover:text-[#C5A059] font-mono text-[10px] shrink-0 cursor-pointer transition-colors"
+                                  title="Antecipar o estudo desta aula no Cronômetro"
+                                >
+                                  Focar →
+                                </button>
+                              </div>
+
+                              <TopicosAulaVisualizador
+                                aula={aulaFut}
+                                materiaId={materiaAnaliticaObjeto.id}
+                                variante="compacta"
+                                permitirConclusao={false}
+                                onEditarTopicos={() => setAulaParaEditarTopicos({ materia: materiaAnaliticaObjeto, aula: aulaFut })}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {logsMateriaAnalitica.length === 0 ? (
-                <div className="py-12 text-center text-slate-500 space-y-3" id="no-cycle-logs-state">
-                  <AlertCircle size={32} className="text-[#64748B] mx-auto" />
-                  <p className="text-xs">
-                    Esta matéria ainda não foi ciclada. Para iniciar, registre uma sessão de estudos ou utilize o <strong className="text-white">Cronômetro de Foco</strong> da sub-aba anterior!
-                  </p>
+                <div className="p-4 bg-[#0C0E12] border border-[#1E293B] rounded text-center text-slate-400 text-xs font-mono" id="no-cycle-logs-state">
+                  As tabelas de evolução de ciclos fechados e logs de sessões aparecerão abaixo assim que você registrar a primeira sessão de estudos nesta disciplina.
                 </div>
               ) : (
                 <div className="space-y-6" id="materia-cycle-logs-present">
-                  
-                  {/* Visão de Cobertura do Ciclo Atual e Páginas */}
-                  {(() => {
-                    const totalAulas = materiaAnaliticaObjeto.aulas.length;
-                    const aulasEstudadas = materiaAnaliticaObjeto.aulas.filter(a => {
-                      const count = logsMateriaAnalitica.filter(l => l.aulaId === a.id).length;
-                      return count > 0 || a.status === StatusAula.Concluido || (a.progressoPercentual !== undefined && a.progressoPercentual > 0);
-                    }).length;
-                    const aulasConcluidas = materiaAnaliticaObjeto.aulas.filter(a => a.status === StatusAula.Concluido).length;
-                    const pctCobertura = totalAulas > 0 ? Math.round((aulasEstudadas / totalAulas) * 100) : 0;
-                    const totalPaginasLidas = materiaAnaliticaObjeto.aulas.reduce((acc, a) => acc + (a.paginasLidas || 0), 0);
-                    const totalPaginas = materiaAnaliticaObjeto.aulas.reduce((acc, a) => acc + (a.paginasTotais || 0), 0);
-
-                    return (
-                      <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded space-y-2">
-                        <div className="flex items-center justify-between text-xs font-mono">
-                          <span className="text-[#94A3B8] font-bold flex items-center gap-1.5">
-                            <Layers size={13} className="text-[#C5A059]" /> Cobertura do Ciclo Nesta Matéria
-                          </span>
-                          <span className="text-white font-bold">
-                            {aulasEstudadas}/{totalAulas} aulas ({pctCobertura}%) · <span className="text-emerald-400">{aulasConcluidas} concluídas</span>
-                          </span>
-                        </div>
-                        <div className="w-full bg-[#1E293B] rounded-full h-2 overflow-hidden">
-                          <div 
-                            className="bg-gradient-to-r from-[#C5A059] to-emerald-400 h-2 rounded-full transition-all duration-500"
-                            style={{ width: `${Math.min(100, Math.max(4, pctCobertura))}%` }}
-                          />
-                        </div>
-                        {totalPaginas > 0 && (
-                          <div className="flex items-center justify-between text-[11px] font-mono text-[#64748B] pt-0.5">
-                            <span>Páginas Lidas no Material:</span>
-                            <span className="text-slate-300 font-bold">
-                              {totalPaginasLidas} / {totalPaginas} págs ({Math.round((totalPaginasLidas / totalPaginas) * 100)}%)
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
-
                   {/* Ciclos de Estudo por Aula */}
                   <div className="bg-[#0C0E12] border border-[#1E293B] p-4 rounded">
                     <h5 className="text-[10px] font-mono font-bold text-[#64748B] mb-3 uppercase tracking-wide">Aproveitamento e Foco por Aula:</h5>
                     <div className="flex flex-wrap gap-1.5 max-h-[140px] overflow-y-auto pr-1 custom-scrollbar">
                       {materiaAnaliticaObjeto.aulas.map(aula => {
-                        const contagemAula = logsMateriaAnalitica.filter(l => l.aulaId === aula.id).length;
-                        const qResolv = aula.questoesResolvidas || 0;
-                        const qAcert = aula.questoesAcertadas || 0;
-                        const qPct = qResolv > 0 ? Math.round((qAcert / qResolv) * 100) : 0;
+                        const recAula = obterMetricasReconciliadasAula(aula, logsMateriaAnalitica);
+                        const contagemAula = recAula.sessoesCount;
+                        const qResolv = recAula.questoesResolvidas;
+                        const qPct = recAula.taxaAcerto;
                         const target = obterMetaMateria(materiaAnaliticaObjeto);
                         const isConcluida = aula.status === StatusAula.Concluido;
                         const temPaginas = aula.paginasTotais && aula.paginasTotais > 0;
@@ -1308,6 +3201,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                           <th className="py-3 px-2 text-center">Questões (Resol / Acer / Err)</th>
                           <th className="py-3 px-2 text-right">Aproveitamento</th>
                           <th className="py-3 px-2 text-center">Status Ciclo</th>
+                          <th className="py-3 px-2 text-right">Ações</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#1E293B]/50">
@@ -1317,6 +3211,107 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                           const accPerc = hasQuestions ? Math.round((log.questoesAcertadas / log.questoesResolvidas) * 100) : 0;
                           const target = obterMetaMateria(materiaAnaliticaObjeto);
                           const isSuccess = accPerc >= target;
+                          const isEditando = logEmEdicaoCicloId === log.id;
+
+                          if (isEditando) {
+                            return (
+                              <tr key={log.id} className="bg-[#1E293B]/60 border-l-2 border-[#C5A059]">
+                                <td className="py-3 px-2 text-center font-mono font-black text-white">
+                                  <span className="bg-[#1E293B] border border-[#2D3748] px-2 py-0.5 rounded text-[10px] text-[#C5A059]">
+                                    Ciclo {cycleNum}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-2 font-mono text-slate-300">
+                                  {new Date(log.data).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}
+                                </td>
+                                <td className="py-3 px-2 text-center">
+                                  <input 
+                                    type="number"
+                                    min="1"
+                                    value={editCicloDuracaoMin}
+                                    onChange={(e) => setEditCicloDuracaoMin(parseInt(e.target.value) || 0)}
+                                    className="w-16 bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-center text-xs text-white outline-none focus:border-[#C5A059] font-mono"
+                                  />m
+                                </td>
+                                <td className="py-3 px-2 font-medium">
+                                  <span className="text-[10px] bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded font-mono">
+                                    {log.tipo}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-2 text-center">
+                                  <div className="flex items-center gap-1.5 justify-center">
+                                    <input 
+                                      type="number"
+                                      min="0"
+                                      title="Acertos"
+                                      value={editCicloAcertos}
+                                      onChange={(e) => {
+                                        const ac = parseInt(e.target.value) || 0;
+                                        setEditCicloAcertos(ac);
+                                        setEditCicloResolv(ac + editCicloErros);
+                                      }}
+                                      className="w-12 bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-center text-xs text-emerald-400 font-bold outline-none focus:border-[#C5A059] font-mono"
+                                    />
+                                    <span className="text-slate-500">/</span>
+                                    <input 
+                                      type="number"
+                                      min="0"
+                                      title="Erros"
+                                      value={editCicloErros}
+                                      onChange={(e) => {
+                                        const er = parseInt(e.target.value) || 0;
+                                        setEditCicloErros(er);
+                                        setEditCicloResolv(editCicloAcertos + er);
+                                      }}
+                                      className="w-12 bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-center text-xs text-rose-400 font-bold outline-none focus:border-[#C5A059] font-mono"
+                                    />
+                                    <span className="text-[10px] text-slate-400 font-mono">({editCicloResolv}Q)</span>
+                                  </div>
+                                </td>
+                                <td className="py-3 px-2 text-right font-mono font-bold text-[13px] text-[#C5A059]">
+                                  {editCicloResolv > 0 ? `${Math.round((editCicloAcertos / editCicloResolv) * 100)}%` : '-'}
+                                </td>
+                                <td className="py-3 px-2 text-center">
+                                  <input 
+                                    type="text"
+                                    value={editCicloComentarios}
+                                    onChange={(e) => setEditCicloComentarios(e.target.value)}
+                                    placeholder="Obs..."
+                                    className="w-24 bg-[#0C0E12] border border-[#2D3748] rounded p-1 text-[11px] text-slate-200 outline-none focus:border-[#C5A059]"
+                                  />
+                                </td>
+                                <td className="py-3 px-2 text-right whitespace-nowrap">
+                                  <div className="flex items-center justify-end gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onEditarLog?.(log.id, {
+                                          duracaoMinutos: Math.max(1, editCicloDuracaoMin),
+                                          questoesResolvidas: editCicloResolv,
+                                          questoesAcertadas: editCicloAcertos,
+                                          questoesErradas: editCicloErros,
+                                          comentarios: editCicloComentarios
+                                        });
+                                        setLogEmEdicaoCicloId(null);
+                                      }}
+                                      className="p-1.5 bg-emerald-500/20 hover:bg-emerald-500/40 border border-emerald-500/40 text-emerald-400 rounded transition-colors"
+                                      title="Salvar Alterações"
+                                    >
+                                      <Check size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setLogEmEdicaoCicloId(null)}
+                                      className="p-1.5 bg-[#1E293B] hover:bg-[#2D3748] text-slate-400 rounded transition-colors"
+                                      title="Cancelar"
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          }
 
                           return (
                             <tr key={log.id} className="hover:bg-[#1E293B]/20 transition-colors">
@@ -1329,7 +3324,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                               
                               {/* Data de Execução */}
                               <td className="py-3 px-2 font-mono text-slate-400">
-                                {new Date(log.data).toLocaleDateString('pt-BR')}
+                                {new Date(log.data).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}
                               </td>
 
                               {/* Duração em Minutos */}
@@ -1378,6 +3373,44 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                                   )}
                                 </div>
                               </td>
+
+                              {/* Ações: Editar e Excluir */}
+                              <td className="py-3 px-2 text-right whitespace-nowrap">
+                                <div className="flex items-center justify-end gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setLogEmEdicaoCicloId(log.id);
+                                      setEditCicloDuracaoMin(log.duracaoMinutos || 0);
+                                      setEditCicloAcertos(log.questoesAcertadas || 0);
+                                      setEditCicloErros(log.questoesErradas || 0);
+                                      setEditCicloResolv(log.questoesResolvidas || 0);
+                                      setEditCicloComentarios(log.comentarios || '');
+                                    }}
+                                    className="p-1.5 bg-[#1E293B] hover:bg-[#2D3748] text-slate-300 hover:text-[#C5A059] rounded border border-[#2D3748] transition-colors"
+                                    title="Editar questões ou minutos desta sessão"
+                                  >
+                                    <Edit2 size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmDialog({
+                                        title: 'Excluir registro do histórico?',
+                                        message: `Deseja realmente excluir este histórico do Ciclo ${cycleNum} (${log.duracaoMinutos} min)? As métricas da aula e disciplina serão recalculadas.`,
+                                        confirmLabel: 'Excluir Registro',
+                                        tone: 'danger',
+                                        onConfirm: () => onExcluirLog?.(log.id),
+                                      });
+                                    }}
+                                    className="p-1.5 bg-rose-950/30 hover:bg-rose-900/60 text-rose-400 rounded border border-rose-900/50 transition-colors"
+                                    aria-label="Excluir este histórico"
+                                    title="Excluir este histórico"
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                </div>
+                              </td>
                             </tr>
                           );
                         })}
@@ -1385,36 +3418,46 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                     </table>
                   </div>
 
-                  {/* MINI GRÁFICO DE APRENDIZADO LINEAR ENTRE CICLOS */}
+                  {/* MINI GRÁFICO DE APRENDIZADO LINEAR ENTRE CICLOS / SESSÕES (ACH-F7-07: scroll horizontal seguro para 31+ sessões) */}
                   <div className="bg-[#0C0E12] border border-[#1E293B] p-5 rounded space-y-4">
-                    <h5 className="text-xs font-display font-medium text-white flex items-center gap-1.5">
-                      <LineChart size={14} className="text-[#C5A059]" /> Evolução Percentual Intercíclica
-                    </h5>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h5 className="text-xs font-display font-medium text-white flex items-center gap-1.5">
+                        <LineChart size={14} className="text-[#C5A059]" /> Evolução Percentual Intercíclica
+                      </h5>
+                      <span className="text-[10px] font-mono text-[#94A3B8]">
+                        {logsMateriaAnalitica.length} sessões registradas
+                      </span>
+                    </div>
                     
-                    <div className="flex items-end justify-between h-24 pt-4 border-b border-[#1E293B] px-4 font-mono select-none" id="mini-linear-bar-chart">
-                      {logsMateriaAnalitica.map((log, index) => {
-                        const hasQuestions = log.questoesResolvidas > 0;
-                        const accPerc = hasQuestions ? Math.round((log.questoesAcertadas / log.questoesResolvidas) * 100) : 0;
-                        const cycleNum = index + 1;
+                    <div className="overflow-x-auto pb-2 custom-scrollbar">
+                      <div className="flex items-end justify-between min-w-max h-28 pt-6 border-b border-[#1E293B] px-3 gap-1.5 font-mono select-none" id="mini-linear-bar-chart">
+                        {logsMateriaAnalitica.map((log, index) => {
+                          const hasQuestions = log.questoesResolvidas > 0;
+                          const accPerc = hasQuestions ? Math.round((log.questoesAcertadas / log.questoesResolvidas) * 100) : 0;
+                          const cycleNum = index + 1;
 
-                        return (
-                          <div key={log.id} className="flex flex-col items-center flex-1 group relative">
-                            {/* Gráfico Bar Tooltip */}
-                            <span className="absolute -top-6 text-[10px] bg-slate-900 border border-slate-700 text-[#C5A059] font-bold px-1.5 py-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity">
-                              {hasQuestions ? `${accPerc}%` : 'Sem Q.'}
-                            </span>
-                            
-                            {/* Altura da Barra */}
-                            <div 
-                              className="w-5 bg-[#C5A059]/40 hover:bg-[#C5A059]/80 rounded-t transition-all cursor-pointer"
-                              style={{ height: `${hasQuestions ? Math.max(8, accPerc) : 6}px` }}
-                            />
-                            
-                            {/* Rótulo da Barra */}
-                            <span className="text-[9px] text-[#64748B] mt-1.5">Cycle {cycleNum}</span>
-                          </div>
-                        );
-                      })}
+                          return (
+                            <div key={log.id} className="flex flex-col items-center flex-1 min-w-[28px] shrink-0 group relative">
+                              {/* Gráfico Bar Tooltip */}
+                              <span className="absolute -top-6 text-[10px] bg-slate-900 border border-slate-700 text-[#C5A059] font-bold px-1.5 py-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap z-10">
+                                {hasQuestions ? `S${cycleNum}: ${accPerc}%` : 'Sem Q.'}
+                              </span>
+                              
+                              {/* Altura da Barra */}
+                              <div 
+                                className="w-5 bg-[#C5A059]/40 hover:bg-[#C5A059]/80 rounded-t transition-all cursor-pointer"
+                                style={{ height: `${hasQuestions ? Math.max(8, Math.round(accPerc * 0.72)) : 6}px` }}
+                                title={`Sessão #${cycleNum}: ${hasQuestions ? `${accPerc}% (${log.questoesAcertadas}/${log.questoesResolvidas} Q)` : 'Sem questões'}`}
+                              />
+                              
+                              {/* Rótulo da Barra */}
+                              <span className="text-[9px] text-[#64748B] mt-1.5 whitespace-nowrap">
+                                {logsMateriaAnalitica.length > 14 ? `S${cycleNum}` : `Sessão ${cycleNum}`}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                     <p className="text-[10px] text-[#64748B] text-center italic leading-normal">
                       Passe o mouse por cima das barras verticais para visualizar o índice de cada ciclo sequenciado deste assunto Estratégia TCU. Use essa tendência analítica para verificar se o seu aproveitamento de véspera está aumentando ou diminuindo!
@@ -1433,13 +3476,19 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
 
       {/* 3. MODAL / FORM MULTI-AULAS PARA LOGAR SESSÃO DE ESTUDOS */}
       {mostrarFormLog && (
-        <div className="fixed inset-0 bg-[#0C0E12]/85 backdrop-blur-sm flex items-center justify-center p-3 md:p-6 z-[60] animate-fade-in overflow-y-auto" id="study-session-log-modal">
-          <div className="bg-[#0F172A] border border-[#1E293B] rounded-lg w-full max-w-2xl p-5 md:p-6 shadow-2xl relative my-auto max-h-[90vh] flex flex-col">
+        <div
+          className="fixed inset-0 bg-[#0C0E12]/85 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 md:p-6 z-[60] animate-fade-in overflow-y-auto"
+          id="study-session-log-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="study-session-log-modal-title"
+        >
+          <div className="bg-[#0F172A] border-t sm:border border-[#1E293B] rounded-t-2xl sm:rounded-lg w-full max-w-2xl p-4 sm:p-5 md:p-6 shadow-2xl relative my-0 sm:my-auto max-h-[92dvh] sm:max-h-[90dvh] flex flex-col safe-area-bottom">
             
             {/* Modal Header */}
             <div className="flex items-center justify-between pb-3 border-b border-[#1E293B] mb-4">
               <div>
-                <h3 className="text-base md:text-lg font-display font-medium text-white flex items-center gap-2">
+                <h3 id="study-session-log-modal-title" className="text-base md:text-lg font-display font-medium text-white flex items-center gap-2">
                   <ListPlus size={20} className="text-[#C5A059]" />
                   Salvar Registro de Estudo
                 </h3>
@@ -1506,7 +3555,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                           <select
                             value={item.aulaId}
                             onChange={(e) => handleAtualizarAulaItem(item.id, { aulaId: e.target.value })}
-                            className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-2 text-xs text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans"
+                            className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-2 text-base sm:text-xs text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans"
                             required
                           >
                             {(materiaAtiva?.aulas || []).map(a => (
@@ -1524,7 +3573,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                           <select
                             value={item.tipo}
                             onChange={(e: any) => handleAtualizarAulaItem(item.id, { tipo: e.target.value })}
-                            className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-2 text-xs text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans"
+                            className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-2 text-base sm:text-xs text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans"
                           >
                             <option value="Teoria (PDF)" className="bg-[#0F172A]">Teoria (PDF)</option>
                             <option value="Vídeo" className="bg-[#0F172A]">Vídeoaula</option>
@@ -1536,7 +3585,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                       </div>
 
                       {/* Tempo e Exercícios da Aula */}
-                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-[#0F172A]/70 p-3 rounded border border-[#1E293B]/70">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 bg-[#0F172A]/70 p-2.5 sm:p-3 rounded border border-[#1E293B]/70">
                         <div>
                           <label className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-wider block mb-1">
                             Duração (min)
@@ -1585,8 +3634,8 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                             type="number" 
                             min="0"
                             value={item.questoesErradas}
-                            readOnly
-                            className="w-full bg-[#1E293B]/40 border border-[#2D3748] rounded p-2 text-center text-xs font-semibold font-mono text-rose-400 outline-none select-none opacity-80"
+                            onChange={(e) => handleAtualizarAulaItem(item.id, { questoesErradas: parseInt(e.target.value) || 0 })}
+                            className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-2 text-center text-xs font-semibold font-mono text-rose-400 outline-none focus:border-[#C5A059]"
                           />
                         </div>
                       </div>
@@ -1600,19 +3649,202 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                           
                           {/* Toggle Concluída vs Em Andamento */}
                           <div className="flex items-center gap-3">
-                            <label className="flex items-center gap-1.5 cursor-pointer text-xs text-slate-300 select-none">
+                            <label className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border cursor-pointer select-none transition-all ${
+                              item.concluida 
+                                ? 'bg-emerald-950/40 border-emerald-500/60 text-emerald-400 font-bold shadow-sm shadow-emerald-900/30' 
+                                : 'bg-[#1E293B]/70 border-[#334155] text-slate-300 hover:border-[#C5A059]/50'
+                            }`}>
                               <input 
                                 type="checkbox"
                                 checked={item.concluida}
-                                onChange={(e) => handleAtualizarAulaItem(item.id, { concluida: e.target.checked })}
-                                className="w-3.5 h-3.5 accent-[#C5A059] rounded cursor-pointer"
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  const aulaRef = materiaAtiva?.aulas.find(a => a.id === item.aulaId);
+                                  // Se marcar como concluída, marcar todos os tópicos; se desmarcar, manter como estavam
+                                  let newTopMap = item.topicosConcluidosMap;
+                                  if (aulaRef?.topicos && aulaRef.topicos.length > 0) {
+                                    newTopMap = {};
+                                    aulaRef.topicos.forEach(t => {
+                                      newTopMap![t.id] = checked;
+                                    });
+                                  }
+                                  handleAtualizarAulaItem(item.id, { 
+                                    concluida: checked,
+                                    topicosConcluidosMap: newTopMap 
+                                  });
+                                }}
+                                className="w-4 h-4 accent-emerald-500 rounded cursor-pointer"
                               />
-                              <span className={item.concluida ? 'text-emerald-400 font-bold' : ''}>
-                                {item.concluida ? '✓ Aula Concluída (100%)' : 'Marcar como Concluída'}
+                              <span className="text-xs">
+                                {item.concluida ? '✓ Aula 100% Concluída' : 'Marcar Aula como Concluída'}
                               </span>
                             </label>
                           </div>
                         </div>
+
+                        {/* Checklist Granular de Tópicos da Aula se houver tópicos indexados */}
+                        {(() => {
+                          const aulaRef = materiaAtiva?.aulas.find(a => a.id === item.aulaId);
+                          if (!aulaRef?.topicos || aulaRef.topicos.length === 0) return null;
+
+                          const topicos = aulaRef.topicos;
+                          const total = topicos.length;
+                          const concluidosCount = topicos.filter(t => {
+                            if (item.topicosConcluidosMap && t.id in item.topicosConcluidosMap) {
+                              return item.topicosConcluidosMap[t.id];
+                            }
+                            return item.concluida ? true : Boolean(t.concluido);
+                          }).length;
+
+                          return (
+                            <div className="bg-[#0C0E12] border border-[#1E293B] rounded-lg p-2.5 my-2">
+                              <div className="flex items-center justify-between pb-1.5 border-b border-[#1E293B] mb-2">
+                                <span className="text-[10px] font-mono font-bold text-[#C5A059] uppercase tracking-wider flex items-center gap-1.5">
+                                  <span>📌 Tópicos Estudados Desta Aula:</span>
+                                </span>
+                                <span className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${concluidosCount === total ? 'bg-emerald-500/20 text-emerald-400' : 'bg-[#1E293B] text-[#94A3B8]'}`}>
+                                  {concluidosCount}/{total} concluídos ({Math.round((concluidosCount / total) * 100)}%)
+                                </span>
+                              </div>
+                              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                                {topicos.map((topico, idx) => {
+                                  const isChecked = item.topicosConcluidosMap && topico.id in item.topicosConcluidosMap
+                                    ? Boolean(item.topicosConcluidosMap[topico.id])
+                                    : (item.concluida ? true : Boolean(topico.concluido));
+                                  const tqSession = item.topicosQuestoesMap?.[topico.id] || { acertos: 0, erros: 0 };
+                                  const totTq = (tqSession.acertos || 0) + (tqSession.erros || 0);
+
+                                  const handleModalTopicoQuestoesChange = (novoAc: number, novoEr: number) => {
+                                    const nextQMap: Record<string, { acertos: number; erros: number }> = { ...(item.topicosQuestoesMap || {}) };
+                                    nextQMap[topico.id] = { acertos: Math.max(0, novoAc), erros: Math.max(0, novoEr) };
+
+                                    let somaAc = 0;
+                                    let somaEr = 0;
+                                    Object.values(nextQMap).forEach((v: { acertos: number; erros: number }) => {
+                                      somaAc += v.acertos || 0;
+                                      somaEr += v.erros || 0;
+                                    });
+
+                                    const currentMap = { ...(item.topicosConcluidosMap || {}) };
+                                    topicos.forEach(t => {
+                                      if (!(t.id in currentMap)) {
+                                        currentMap[t.id] = item.concluida ? true : Boolean(t.concluido);
+                                      }
+                                    });
+                                    if (novoAc + novoEr > 0) {
+                                      currentMap[topico.id] = true;
+                                    }
+                                    const allDone = topicos.every(t => currentMap[t.id]);
+
+                                    handleAtualizarAulaItem(item.id, {
+                                      topicosQuestoesMap: nextQMap,
+                                      topicosConcluidosMap: currentMap,
+                                      concluida: allDone,
+                                      questoesAcertadas: somaAc,
+                                      questoesErradas: somaEr,
+                                      questoesResolvidas: somaAc + somaEr
+                                    });
+                                  };
+
+                                  return (
+                                    <div 
+                                      key={topico.id}
+                                      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2 rounded transition-colors text-xs ${
+                                        isChecked ? 'bg-emerald-950/20 border border-emerald-900/40 text-emerald-300' : 'bg-[#1E293B]/40 hover:bg-[#1E293B]/70 border border-transparent text-slate-300'
+                                      }`}
+                                    >
+                                      <label className="flex items-start gap-2 cursor-pointer select-none flex-1 min-w-0">
+                                        <input 
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={(e) => {
+                                            const nextCheck = e.target.checked;
+                                            const currentMap = { ...(item.topicosConcluidosMap || {}) };
+                                            // Se o mapa não tinha os outros, inicializar a partir da aula
+                                            topicos.forEach(t => {
+                                              if (!(t.id in currentMap)) {
+                                                currentMap[t.id] = item.concluida ? true : Boolean(t.concluido);
+                                              }
+                                            });
+                                            currentMap[topico.id] = nextCheck;
+
+                                            // Se todos estiverem marcados, marca a aula como 100% concluída; se não, desmarca conclusão total
+                                            const allDone = topicos.every(t => currentMap[t.id]);
+                                            handleAtualizarAulaItem(item.id, {
+                                              topicosConcluidosMap: currentMap,
+                                              concluida: allDone
+                                            });
+                                          }}
+                                          className="w-3.5 h-3.5 mt-0.5 accent-emerald-500 rounded cursor-pointer shrink-0"
+                                        />
+                                        <div className="flex-1 min-w-0">
+                                          <div className="font-semibold text-xs leading-tight break-words">
+                                            <span className="text-[#64748B] font-mono mr-1.5">{idx + 1}.</span>
+                                            {topico.titulo}
+                                          </div>
+                                          {(topico.paginaInicio !== undefined || (topico.tags && topico.tags.length > 0) || (topico.questoesResolvidas || 0) > 0) && (
+                                            <div className="text-[10px] text-[#64748B] font-mono mt-0.5 flex flex-wrap gap-1.5 items-center">
+                                              {topico.paginaInicio !== undefined && (
+                                                <span>Págs {topico.paginaInicio}-{topico.paginaFim || '?'}</span>
+                                              )}
+                                              {(topico.questoesResolvidas || 0) > 0 && (
+                                                <span className="text-slate-400">
+                                                  Acum.: {topico.questoesResolvidas}Q (+{topico.questoesAcertadas || 0}/-{topico.questoesErradas || 0})
+                                                </span>
+                                              )}
+                                              {topico.tags?.map((tg, tagI) => (
+                                                <span key={tagI} className="text-[#94A3B8]">#{tg}</span>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      </label>
+
+                                      {/* Controles Rápidos de Questões por Tópico no Modal (Mobile & Desktop) */}
+                                      <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] self-end sm:self-center">
+                                        <div className="flex items-center gap-1 bg-emerald-950/30 border border-emerald-500/30 rounded px-1.5 py-0.5">
+                                          <span className="text-emerald-400 font-bold">+C:</span>
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            max="999"
+                                            value={tqSession.acertos || 0}
+                                            onChange={(e) => {
+                                              const val = e.target.value === '' ? 0 : Math.max(0, parseInt(e.target.value, 10) || 0);
+                                              handleModalTopicoQuestoesChange(val, tqSession.erros || 0);
+                                            }}
+                                            className="w-10 bg-[#08090C] border border-emerald-500/30 rounded px-1 py-0.5 text-center text-emerald-300 font-bold text-xs outline-none"
+                                            title="Questões certas neste tópico nesta sessão"
+                                          />
+                                        </div>
+                                        <div className="flex items-center gap-1 bg-rose-950/30 border border-rose-500/30 rounded px-1.5 py-0.5">
+                                          <span className="text-rose-400 font-bold">-E:</span>
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            max="999"
+                                            value={tqSession.erros || 0}
+                                            onChange={(e) => {
+                                              const val = e.target.value === '' ? 0 : Math.max(0, parseInt(e.target.value, 10) || 0);
+                                              handleModalTopicoQuestoesChange(tqSession.acertos || 0, val);
+                                            }}
+                                            className="w-10 bg-[#08090C] border border-rose-500/30 rounded px-1 py-0.5 text-center text-rose-300 font-bold text-xs outline-none"
+                                            title="Questões erradas neste tópico nesta sessão"
+                                          />
+                                        </div>
+                                        {totTq > 0 && (
+                                          <span className="text-slate-300 font-bold px-1">
+                                            {totTq}Q
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })()}
 
                         {/* Campos de Páginas se não concluída ou para detalhamento */}
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
@@ -1712,18 +3944,18 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                 );
               })()}
 
-              {/* Ações do Rodapé */}
-              <div className="flex justify-end space-x-2 pt-2 border-t border-[#1E293B]" id="modal-footer-actions">
+              {/* Ações do Rodapé com Docking Fixo / Sticky contra oclusão de Teclado Mobile */}
+              <div className="sticky bottom-0 bg-[#0F172A] -mx-4 -mb-4 px-4 py-3 sm:-mx-6 sm:-mb-6 sm:px-6 sm:py-3.5 border-t border-[#1E293B] flex flex-col-reverse sm:flex-row justify-end gap-2 z-20 shadow-2xl" id="modal-footer-actions">
                 <button
                   type="button"
                   onClick={() => setMostrarFormLog(false)}
-                  className="px-4 py-2 bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#E2E8F0] border border-[#2D3748] rounded text-xs font-semibold font-sans transition-colors cursor-pointer"
+                  className="w-full sm:w-auto px-4 py-2.5 bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#E2E8F0] border border-[#2D3748] rounded text-xs font-semibold font-sans transition-colors cursor-pointer min-h-[42px] sm:min-h-0 text-center"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-[#C5A059] text-black font-semibold hover:bg-[#C5A059]/90 rounded text-xs font-sans transition-colors flex items-center gap-1.5 shadow-md shadow-[#C5A059]/10 cursor-pointer"
+                  className="w-full sm:w-auto px-5 py-2.5 bg-[#C5A059] text-black font-semibold hover:bg-[#C5A059]/90 rounded text-xs font-sans transition-colors flex items-center justify-center gap-1.5 shadow-md shadow-[#C5A059]/10 cursor-pointer min-h-[42px] sm:min-h-0"
                 >
                   <CheckSquare size={14} /> Salvar e Avançar Ciclo
                 </button>
@@ -1733,291 +3965,330 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
         </div>
       )}
 
-      {/* 4. FOCUSED BACKDROP OVERLAY MODAL */}
+      {/* 4. FOCUSED BACKDROP OVERLAY MODAL (TELA CHEIA / FULL SCREEN) */}
       {mostrarModalFoco && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6 bg-[#0C0E12]/85 backdrop-blur-md overflow-y-auto animate-fade-in" id="focused-modal-overlay">
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-[#0C0E12] text-[#E2E8F0] w-full h-[100dvh] max-h-[100dvh] overflow-hidden animate-fade-in select-none"
+          id="focused-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="focused-modal-title"
+        >
           
-          <div className="bg-[#0F172A] border border-[#1E293B] rounded-lg w-full md:w-[80%] max-w-6xl shadow-2xl overflow-hidden flex flex-col my-8" id="focused-modal-card">
-            
-            {/* Modal Header */}
-            <div className="border-b border-[#1E293B] px-6 py-4 flex justify-between items-center bg-[#0C0E12]/40">
-              <div className="flex items-center gap-2.5">
-                <span className="relative flex h-2 w-2">
-                  <span className={`animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75 ${rodando ? '' : 'hidden'}`}></span>
-                  <span className={`relative inline-flex rounded-full h-2 w-2 ${rodando ? 'bg-emerald-500' : 'bg-rose-500'}`}></span>
+          {/* Header Fixo da Tela Cheia */}
+          <div className="border-b border-[#1E293B] px-3.5 sm:px-4 md:px-8 py-3.5 flex justify-between items-center bg-[#0F172A] shrink-0 gap-2" id="focused-fullscreen-header">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 pr-1 sm:pr-2">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className={`animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75 ${rodando ? '' : 'hidden'}`}></span>
+                <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${rodando ? 'bg-emerald-500' : 'bg-rose-500'}`}></span>
+              </span>
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                <span 
+                  className="text-[10px] font-mono font-black uppercase tracking-widest text-white px-2 py-0.5 rounded shrink-0"
+                  style={{ backgroundColor: materiaAtiva?.cor || '#3b82f6' }}
+                >
+                  {materiaAtiva?.sigla || 'TCU'}
                 </span>
-                <span className="text-xs font-mono font-bold text-[#64748B] uppercase tracking-wider">
+                <h2 id="focused-modal-title" className="text-xs sm:text-sm md:text-base font-display font-bold text-white tracking-wide truncate max-w-[150px] sm:max-w-xs md:max-w-none">
                   Modo Foco Ativo — {materiaAtiva?.nome}
+                </h2>
+                <span className="hidden sm:inline text-[10px] font-mono px-2 py-0.5 rounded bg-[#1E293B] text-[#C5A059] border border-[#C5A059]/30 shrink-0">
+                  Ciclo de Estudos TCU
                 </span>
               </div>
-              
+            </div>
+            
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setMostrarModalFoco(false)}
-                className="text-[#64748B] hover:text-white transition-colors p-1.5 hover:bg-[#1E293B] rounded-full cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
+                className="text-[#94A3B8] hover:text-white transition-all px-2.5 sm:px-3 py-1.5 bg-[#1E293B] hover:bg-[#2D3748] border border-[#2D3748] rounded-lg cursor-pointer flex items-center gap-1.5 text-xs font-semibold min-h-[36px]"
                 title="Minimizar (O timer continuará rodando em background)"
               >
-                <span className="hidden sm:inline">Minimizar</span>
-                <X size={16} />
+                <span>Minimizar</span>
+                <X size={15} />
               </button>
             </div>
+          </div>
 
-            {/* Modal Body: Grid 1:3 vertical stack */}
-            <div className="p-6 flex flex-col gap-6 overflow-y-auto max-h-[calc(100vh-120px)]" id="modal-body-stack">
+          {/* Corpo Rolável da Tela Cheia */}
+          <div className="flex-1 overflow-y-auto px-4 md:px-8 py-4 space-y-4" id="focused-fullscreen-body">
+            
+            {/* LINHA 1: CONTEXTO DA AULA & HISTÓRICO (LARGURA TOTAL EM LINHA) */}
+            <div className="w-full max-w-full min-w-0 overflow-hidden bg-[#0F172A] border border-[#1E293B] rounded-xl p-3.5 sm:p-4 md:p-5 shadow-lg space-y-3" id="modal-col-lesson">
               
-              {/* Linha 1: Contexto (Esquerda) e Cronômetro (Direita) */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" id="modal-row-context-timer">
-                
-                {/* Coluna Esquerda: Contexto */}
-                <div className="lg:col-span-6 bg-[#0C0E12] border border-[#1E293B] rounded p-5 space-y-4 flex flex-col justify-between" id="modal-col-lesson">
-                  <div className="space-y-4">
-                    <div className="flex justify-between items-start">
-                      <div className="space-y-1">
-                        <span 
-                          className="text-[10px] font-mono font-black uppercase tracking-widest text-white px-2.5 py-0.5 rounded inline-block"
-                          style={{ backgroundColor: materiaAtiva?.cor || '#3b82f6' }}
-                        >
-                          {materiaAtiva?.sigla || 'TCU'}
-                        </span>
-                        <h3 className="text-lg font-display font-medium text-white">{materiaAtiva?.nome}</h3>
-                      </div>
+              {/* Barra Superior da Aula: Navegação e Seleção de Tópico */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 sm:gap-3 border-b border-[#1E293B]/60 pb-3">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5 sm:gap-2.5 flex-1 min-w-0">
+                  <span className="text-[11px] sm:text-xs font-mono font-bold text-[#C5A059] uppercase tracking-wider shrink-0">
+                    Tópico do Estratégia:
+                  </span>
+                  <select 
+                    value={aulaSelecionadaId} 
+                    onChange={(e) => handleSelecionarAulaAtiva(e.target.value)}
+                    className="flex-1 w-full max-w-full bg-[#0C0E12] border border-[#2D3748] rounded-lg px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans transition-all truncate pr-7 h-9"
+                    style={{ maxWidth: '100%' }}
+                  >
+                    {(materiaAtiva?.aulas || []).map(a => {
+                      const numStr = a.numero.toString().padStart(2, '0');
+                      const cleanTitulo = a.titulo.replace(new RegExp(`^(Aula\\s*0?${a.numero}\\s*[-–:]\\s*)+`, 'i'), '').trim();
+                      const shortTitulo = cleanTitulo.length > 34 ? cleanTitulo.slice(0, 34) + '...' : cleanTitulo;
+                      return (
+                        <option key={a.id} value={a.id} className="bg-[#0F172A] text-[#E2E8F0]">
+                          Aula {numStr} - {shortTitulo || cleanTitulo} ({a.status})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
 
-                      <div className="flex space-x-1.5" id="modal-cycle-navigation">
-                        <button 
-                          onClick={handleAnteriorItemCiclo}
-                          className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#C5A059] px-2.5 py-1 rounded text-[11px] font-semibold border border-[#1E293B] transition-colors cursor-pointer active:scale-[0.96]"
-                        >
-                          ⬅️ Ant
-                        </button>
-                        <button 
-                          onClick={handleProximoItemCiclo}
-                          className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#C5A059] px-2.5 py-1 rounded text-[11px] font-semibold border border-[#1E293B] transition-colors cursor-pointer active:scale-[0.96]"
-                        >
-                          Próx ➡️
-                        </button>
-                      </div>
-                    </div>
+                {/* Navegação Rápida entre Matérias do Ciclo */}
+                <div className="flex items-center justify-between sm:justify-start gap-2 shrink-0" id="modal-cycle-navigation">
+                  <span className="text-[10px] text-[#64748B] font-mono uppercase hidden sm:inline">Matéria no Ciclo:</span>
+                  <button 
+                    type="button"
+                    onClick={handleAnteriorItemCiclo}
+                    className="flex-1 sm:flex-initial bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-[#C5A059] px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold border border-[#2D3748] transition-colors cursor-pointer active:scale-95 flex items-center justify-center gap-1"
+                  >
+                    ⬅️ Anterior
+                  </button>
+                  <button 
+                    type="button"
+                    onClick={handleProximoItemCiclo}
+                    className="flex-1 sm:flex-initial bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-[#C5A059] px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold border border-[#2D3748] transition-colors cursor-pointer active:scale-95 flex items-center justify-center gap-1"
+                  >
+                    Próxima ➡️
+                  </button>
+                </div>
+              </div>
 
-                    <div className="border-t border-[#1E293B]/50 pt-3 space-y-2">
-                      <label className="text-[10px] font-mono font-bold uppercase tracking-widest text-[#64748B] block">
-                        Tópico do Estratégia Concursos Vinculado:
-                      </label>
-                      <select 
-                        value={aulaSelecionadaId} 
-                        onChange={(e) => setAulaSelecionadaId(e.target.value)}
-                        className="w-full bg-[#1E293B] border border-[#2D3748] rounded px-3 py-2 text-sm text-[#E2E8F0] outline-none focus:border-[#C5A059] font-sans transition-all"
-                      >
-                        {(materiaAtiva?.aulas || []).map(a => (
-                          <option key={a.id} value={a.id} className="bg-[#0F172A] text-[#E2E8F0]">
-                            Aula {a.numero.toString().padStart(2, '0')} - {a.titulo} ({a.status})
-                          </option>
-                        ))}
-                      </select>
+              {/* Estatísticas da Aula em Linha Horizontal */}
+              {(() => {
+                const aulaInfo = materiaAtiva?.aulas?.find(a => a.id === aulaSelecionadaId);
+                if (!aulaInfo) return null;
+                const recAula = obterMetricasReconciliadasAula(aulaInfo, historico);
+                const qResolv = recAula.questoesResolvidas;
+                const qAcert = recAula.questoesAcertadas;
+                const qErr = recAula.questoesErradas;
+                const pct = recAula.taxaAcerto;
+                const target = obterMetaMateria(materiaAtiva);
 
-                      {(() => {
-                        const aulaInfo = materiaAtiva?.aulas?.find(a => a.id === aulaSelecionadaId);
-                        if (!aulaInfo) return null;
-                        const qResolv = aulaInfo.questoesResolvidas || 0;
-                        const qAcert = aulaInfo.questoesAcertadas || 0;
-                        const qErr = aulaInfo.questoesErradas || 0;
-                        const pct = qResolv > 0 ? Math.round((qAcert / qResolv) * 100) : 0;
-                        const target = obterMetaMateria(materiaAtiva);
-
-                        return (
-                          <div className="bg-[#0F172A] p-3.5 rounded border border-[#1E293B] w-full space-y-2.5" id="modal-lesson-stats">
-                            {/* Sessão Anterior */}
-                            <div className="flex flex-col sm:flex-row sm:items-center text-xs font-mono gap-1.5 sm:gap-4 border-b border-[#1E293B]/50 pb-2.5">
-                              <span className="text-[#C5A059] font-bold sm:w-[130px] w-full shrink-0">Sessão Anterior:</span>
-                              {ultimoLog ? (
-                                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-4 flex-1">
-                                  <span className="text-[#E2E8F0] bg-[#1E293B] px-1.5 py-0.5 rounded text-[10px] font-sans font-bold sm:w-[105px] w-auto text-center shrink-0">{ultimoLog.tipo}</span>
-                                  {ultimoLog.questoesResolvidas > 0 ? (
-                                    (() => {
-                                      const pctUltimo = Math.round((ultimoLog.questoesAcertadas / ultimoLog.questoesResolvidas) * 100);
-                                      return (
-                                        <>
-                                          <span className="text-white font-bold sm:w-[110px] w-auto shrink-0">{ultimoLog.questoesResolvidas} questões</span>
-                                          <span className="text-emerald-400 sm:w-[90px] w-auto shrink-0">{ultimoLog.questoesAcertadas} acertos</span>
-                                          <span className="text-rose-400 sm:w-[80px] w-auto shrink-0">{ultimoLog.questoesErradas} erros</span>
-                                          <span className={`font-bold flex-1 ${pctUltimo >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
-                                            {pctUltimo}% aproveitamento
-                                          </span>
-                                        </>
-                                      );
-                                    })()
-                                  ) : (
-                                    <>
-                                      <span className="text-slate-300 font-semibold sm:w-[110px] w-auto shrink-0">{ultimoLog.duracaoMinutos} min</span>
-                                      <span className="text-[#64748B] italic flex-1">Nenhuma questão realizada nesta sessão</span>
-                                    </>
-                                  )}
-                                </div>
-                              ) : (
-                                <span className="text-[#64748B] italic">Você ainda não estudou esta aula.</span>
-                              )}
-                            </div>
-
-                            {/* Histórico Acumulado */}
-                            <div className="flex flex-col sm:flex-row sm:items-center text-xs font-mono gap-1.5 sm:gap-4 pt-0.5">
-                              <span className="text-[#64748B] font-bold sm:w-[130px] w-full shrink-0">Total Acumulado:</span>
-                              {qResolv > 0 ? (
-                                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-4 flex-1">
-                                  <span className="text-[#64748B] bg-[#1E293B]/65 px-1.5 py-0.5 rounded text-[10px] font-sans font-bold sm:w-[105px] w-auto text-center shrink-0">Geral</span>
-                                  <span className="text-white font-bold sm:w-[110px] w-auto shrink-0">{qResolv} questões</span>
-                                  <span className="text-emerald-400 sm:w-[90px] w-auto shrink-0">{qAcert} acertos</span>
-                                  <span className="text-rose-400 sm:w-[80px] w-auto shrink-0">{qErr} erros</span>
-                                  <span className={`font-bold flex-1 ${pct >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
-                                    {pct}% aproveitamento (Meta: {target}%)
-                                  </span>
-                                </div>
-                              ) : (
-                                <span className="text-[#64748B] italic">Nenhuma questão realizada nesta aula.</span>
-                              )}
-                            </div>
+                return (
+                  <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3 w-full min-w-0" id="modal-lesson-stats">
+                      {/* Card Sessão Anterior */}
+                      <div className="bg-[#0C0E12] p-2.5 sm:p-3 rounded-lg border border-[#1E293B] flex flex-wrap items-center justify-between gap-1.5 text-xs font-mono min-w-0">
+                        <span className="text-[#C5A059] font-bold shrink-0 text-[11px] sm:text-xs">Sessão Anterior:</span>
+                        {ultimoLog ? (
+                          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                            <span className="text-[#E2E8F0] bg-[#1E293B] px-1.5 py-0.5 rounded text-[10px] font-sans font-bold shrink-0">{ultimoLog.tipo}</span>
+                            {ultimoLog.questoesResolvidas > 0 ? (
+                              (() => {
+                                const pctUltimo = Math.round((ultimoLog.questoesAcertadas / ultimoLog.questoesResolvidas) * 100);
+                                return (
+                                  <>
+                                    <span className="text-white font-bold text-[11px] sm:text-xs">{ultimoLog.questoesResolvidas}Q</span>
+                                    <span className="text-emerald-400 font-bold text-[11px] sm:text-xs">+{ultimoLog.questoesAcertadas}</span>
+                                    <span className="text-rose-400 font-bold text-[11px] sm:text-xs">-{ultimoLog.questoesErradas}</span>
+                                    <span className={`font-bold text-[11px] sm:text-xs ${pctUltimo >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
+                                      ({pctUltimo}%)
+                                    </span>
+                                  </>
+                                );
+                              })()
+                            ) : (
+                              <span className="text-slate-300 font-semibold text-[11px] sm:text-xs">{ultimoLog.duracaoMinutos} min</span>
+                            )}
                           </div>
-                        );
-                      })()}
+                        ) : (
+                          <span className="text-[#64748B] italic text-[11px]">Você ainda não estudou esta aula.</span>
+                        )}
+                      </div>
+
+                      {/* Card Histórico Acumulado */}
+                      <div className="bg-[#0C0E12] p-2.5 sm:p-3 rounded-lg border border-[#1E293B] flex flex-wrap items-center justify-between gap-1.5 text-xs font-mono min-w-0">
+                        <span className="text-[#64748B] font-bold shrink-0 text-[11px] sm:text-xs">Total Acumulado:</span>
+                        {qResolv > 0 ? (
+                          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                            <span className="text-white font-bold text-[11px] sm:text-xs">{qResolv}Q</span>
+                            <span className="text-emerald-400 font-bold text-[11px] sm:text-xs">+{qAcert}</span>
+                            <span className="text-rose-400 font-bold text-[11px] sm:text-xs">-{qErr}</span>
+                            <span className={`font-bold text-[11px] sm:text-xs ${pct >= target ? 'text-emerald-400' : 'text-amber-500'}`}>
+                              {pct}% (Meta: {target}%)
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-[#64748B] italic text-[11px]">Nenhuma questão realizada nesta aula.</span>
+                        )}
+                      </div>
                     </div>
+
+                    {/* Tópicos da Aula em Estudo no Modal com Micro-conclusão interativa */}
+                    <TopicosAulaVisualizador
+                      aula={aulaInfo}
+                      materiaId={materiaAtiva.id}
+                      variante="timeline"
+                      destaqueDourado={true}
+                      permitirConclusao={true}
+                      onToggleTopico={(topicoId) => handleToggleTopicoAula(materiaAtiva.id, aulaInfo, topicoId)}
+                      onEditarTopicos={() => setAulaParaEditarTopicos({ materia: materiaAtiva, aula: aulaInfo })}
+                    />
+                  </>
+                );
+              })()}
+
+            </div>
+
+            {/* LINHA 2: CRONÔMETRO & COMANDOS (LARGURA TOTAL EM LINHA) */}
+            <div className="w-full bg-[#0F172A] border border-[#1E293B] rounded-xl p-4 md:p-5 shadow-lg space-y-3" id="modal-row-timer">
+              
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                
+                {/* Lado Esquerdo: Modo de Timer (Livre vs Alvo) */}
+                <div className="grid grid-cols-2 sm:flex space-x-0 sm:space-x-1 gap-1 sm:gap-0 bg-[#0C0E12] p-1 rounded-lg border border-[#1E293B] shrink-0 w-full sm:w-auto" id="modal-timer-mode-toggle">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleTimerMode(false)}
+                    className={`min-h-[38px] sm:min-h-0 px-3 py-2 sm:py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer flex items-center justify-center text-center touch-manipulation active:scale-98 ${!modoRegressivo ? 'bg-[#1E293B] text-[#C5A059] font-bold shadow' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
+                  >
+                    Cronômetro Livre
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleTimerMode(true)}
+                    className={`min-h-[38px] sm:min-h-0 px-3 py-2 sm:py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer flex items-center justify-center text-center touch-manipulation active:scale-98 ${modoRegressivo ? 'bg-[#1E293B] text-[#C5A059] font-bold shadow' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
+                  >
+                    Temporizador Alvo ({targetMinutos}m)
+                  </button>
+                </div>
+
+                {/* Centro: Display Gigante de Tempo */}
+                <div className="flex items-center justify-center flex-1">
+                  <div
+                    role="timer"
+                    aria-label="Tempo decorrido ou restante no modo foco"
+                    className="text-3xl sm:text-5xl lg:text-6xl font-bold font-mono tracking-wider sm:tracking-widest text-[#C5A059] bg-[#0C0E12] px-4 sm:px-8 py-2.5 rounded-xl border border-[#C5A059]/30 text-center shadow-inner min-w-0 sm:min-w-[240px] w-full sm:w-auto"
+                  >
+                    {formatarTempo(segundos)}
                   </div>
                 </div>
 
-                {/* Coluna Direita: Tempo / Cronômetro */}
-                <div className="lg:col-span-6 bg-[#0C0E12] border border-[#1E293B] rounded p-5 flex flex-col items-center justify-between space-y-4" id="modal-row-timer">
-                  
-                  <div className="flex space-x-1 bg-[#0F172A] p-1 rounded-full border border-[#1E293B]" id="modal-timer-mode-toggle">
-                    <button
-                      type="button"
-                      onClick={() => handleToggleTimerMode(false)}
-                      className={`px-4 py-1.5 rounded-full text-[11px] font-semibold tracking-wide transition-all cursor-pointer ${!modoRegressivo ? 'bg-[#1E293B] text-white' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
-                    >
-                      Cronômetro Livre
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleTimerMode(true)}
-                      className={`px-4 py-1.5 rounded-full text-[11px] font-semibold tracking-wide transition-all cursor-pointer ${modoRegressivo ? 'bg-[#1E293B] text-white' : 'text-[#64748B] hover:text-[#E2E8F0]'}`}
-                    >
-                      Temporizador Alvo ({targetMinutos}m)
-                    </button>
-                  </div>
+                {/* Lado Direito: Ações Principais (Zerar, Iniciar/Pausar, Salvar) */}
+                <div className="grid grid-cols-3 sm:flex items-center gap-2.5 shrink-0 w-full sm:w-auto" id="modal-clock-actions">
+                  <button
+                    type="button"
+                    onClick={handleResetCronometro}
+                    className="p-3 min-w-[44px] min-h-[44px] bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-rose-400 border border-[#2D3748] rounded-xl transition-all cursor-pointer active:scale-95 flex items-center justify-center"
+                    aria-label="Zerar cronômetro"
+                    title="Zerar cronômetro"
+                  >
+                    <RotateCcw size={18} />
+                  </button>
 
-                  <h2 className="text-4xl sm:text-5xl font-bold font-mono tracking-widest text-[#C5A059] bg-[#0F172A] py-3 rounded border border-[#1E293B] w-full text-center shadow-inner max-w-sm">
-                    {formatarTempo(segundos)}
-                  </h2>
-
-                  <div className="flex space-x-3 w-full items-center justify-center max-w-md" id="modal-clock-actions">
-                    <button
-                      type="button"
-                      onClick={handleResetCronometro}
-                      className="p-3 bg-[#1E293B]/60 hover:bg-[#1E293B] text-[#94A3B8] hover:text-rose-400 border border-[#2D3748] rounded-full transition-all cursor-pointer active:scale-[0.95]"
-                      title="Zerar"
-                    >
-                      <RotateCcw size={16} />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleTogglePlay}
-                      className={`flex-1 py-3 rounded-full text-black font-extrabold flex items-center justify-center gap-1.5 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer shadow-lg shadow-[#C5A059]/10 text-xs uppercase tracking-wider ${rodando ? 'bg-amber-600 hover:bg-amber-700 text-white' : 'bg-[#C5A059] hover:bg-[#C5A059]/90'}`}
-                    >
-                      {rodando ? (
-                        <>
-                          <Pause size={14} /> Pausar Foco
-                        </>
-                      ) : (
-                        <>
-                          <Play size={14} /> Iniciar Foco
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleConcluirSessaoEstudo}
-                      disabled={segundos === 0 && !modoRegressivo}
-                      className="px-4 py-3 bg-sky-600 hover:bg-sky-700 text-white rounded-full font-bold text-xs flex items-center justify-center gap-1 disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer active:scale-[0.98] shadow-lg shadow-sky-600/10 uppercase tracking-wider"
-                    >
-                      <CheckSquare size={14} /> Salvar Estudos
-                    </button>
-                  </div>
-
-                  {/* Horários de Início, Retorno e Duração Total */}
-                  <div className="flex flex-wrap gap-2.5 justify-center text-[10px] font-mono text-[#94A3B8] w-full max-w-md pt-1" id="modal-timer-timestamps">
-                    <span className="flex items-center gap-1.5 bg-[#0F172A] border border-[#1E293B] px-3 py-1 rounded text-slate-300">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                      Início: <strong className="text-white">{horaInicio || '--:--:--'}</strong>
-                    </span>
-
-                    {timestampRetorno && (
-                      <span className="flex items-center gap-1.5 bg-[#0F172A] border border-[#C5A059]/40 px-3 py-1 rounded text-[#C5A059]" title="Momento em que a página foi recarregada e a contagem foi retomada com precisão">
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#C5A059] animate-ping" />
-                        Retorno F5: <strong className="text-white">{new Date(timestampRetorno).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' })}</strong>
-                      </span>
-                    )}
-
-                    {horaFim ? (
-                      <span className="flex items-center gap-1.5 bg-[#0F172A] border border-[#1E293B] px-3 py-1 rounded text-slate-300">
-                        <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
-                        Pausa: <strong className="text-white">{horaFim}</strong>
-                      </span>
+                  <button
+                    type="button"
+                    onClick={handleTogglePlay}
+                    className={`col-span-1 px-4 sm:px-6 py-3 rounded-xl text-black font-extrabold flex items-center justify-center gap-2 transition-all hover:scale-105 active:scale-95 cursor-pointer shadow-lg text-xs uppercase tracking-wider ${rodando ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-600/20' : 'bg-[#C5A059] hover:bg-[#C5A059]/90 shadow-[#C5A059]/20'}`}
+                  >
+                    {rodando ? (
+                      <>
+                        <Pause size={16} /> <span className="hidden sm:inline">Pausar</span><span className="sm:hidden">Pausa</span>
+                      </>
                     ) : (
-                      timestampInicio && (
-                        <span className="flex items-center gap-1.5 bg-[#0F172A] border border-[#1E293B] px-3 py-1 rounded text-slate-300" title="Tempo total real decorrido desde o início da sessão">
-                          <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-                          Decorrido: <strong className="text-sky-300">{formatarTempo(Math.max(0, Math.floor((Date.now() - timestampInicio) / 1000)))}</strong>
-                        </span>
-                      )
+                      <>
+                        <Play size={16} /> <span className="hidden sm:inline">Iniciar</span><span className="sm:hidden">Play</span>
+                      </>
                     )}
-                  </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleConcluirSessaoEstudo}
+                    disabled={segundos === 0 && !modoRegressivo}
+                    className="col-span-1 px-3 sm:px-5 py-3 bg-sky-600 hover:bg-sky-500 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer active:scale-95 shadow-lg shadow-sky-600/20 uppercase tracking-wider"
+                  >
+                    <CheckSquare size={16} /> <span className="hidden sm:inline">Salvar Estudos</span><span className="sm:hidden">Salvar</span>
+                  </button>
                 </div>
 
               </div>
 
-              {/* Linha 2: Gabarito de Exercícios Multi-Aulas (Empilhados Verticalmente Sem Rolagem) */}
-              <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-5 space-y-4" id="modal-row-gabarito">
-                
-                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-                  <div>
-                    <h4 className="text-sm font-display font-medium text-white flex items-center gap-2">
-                      <CheckSquare size={16} className="text-[#C5A059]" />
-                      Gabarito em Tempo Real Multi-Aulas
-                    </h4>
-                    <p className="text-[11px] text-[#64748B]">
-                      Alterne entre as aulas estudadas nesta sessão e registre acertos/erros individualmente para cada uma.
-                    </p>
-                  </div>
-                  
-                  <div className="flex gap-1.5 w-full sm:w-auto justify-end">
-                    <button
-                      type="button"
-                      onClick={handleToggleLimiteQuestoes}
-                      className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-[#C5A059] px-2.5 py-1.5 rounded text-[10px] font-bold font-mono border border-[#1E293B] transition-colors cursor-pointer"
-                    >
-                      Limite: {limiteQuestoes} Q
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleClearGabarito}
-                      className="bg-[#1E293B] hover:bg-[#1E293B]/80 text-[#94A3B8] hover:text-rose-400 px-2.5 py-1.5 rounded text-[10px] font-bold font-mono border border-[#1E293B] transition-colors cursor-pointer"
-                      title="Limpar gabarito da aula ativa"
-                    >
-                      Limpar Aula
-                    </button>
-                    {aulasFocoIds.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={handleClearTodosGabaritos}
-                        className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 px-2.5 py-1.5 rounded text-[10px] font-bold font-mono border border-rose-500/30 transition-colors cursor-pointer"
-                        title="Limpar todas as aulas do bloco"
-                      >
-                        Limpar Todas
-                      </button>
-                    )}
-                  </div>
-                </div>
+              {/* Timestamps em Linha Discreta */}
+              <div className="flex flex-wrap items-center justify-between text-[11px] font-mono text-[#94A3B8] pt-2 border-t border-[#1E293B]/50" id="modal-timer-timestamps">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  Início da Sessão: <strong className="text-white">{horaInicio || '--:--:--'}</strong>
+                </span>
 
-                {/* Seletor de Aulas Ativas no Modo Foco (Tabs / Chips Multi-Aulas) */}
-                <div className="bg-[#0F172A] p-2.5 rounded border border-[#1E293B] space-y-2.5">
+                {timestampRetorno && (
+                  <span className="flex items-center gap-1.5 text-[#C5A059]">
+                    <span className="w-2 h-2 rounded-full bg-[#C5A059] animate-ping" />
+                    Retorno F5: <strong className="text-white">{new Date(timestampRetorno).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' })}</strong>
+                  </span>
+                )}
+
+                {horaFim ? (
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-rose-500" />
+                    Pausa: <strong className="text-white">{horaFim}</strong>
+                  </span>
+                ) : (
+                  timestampInicio && (
+                    <span className="flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-sky-400" />
+                      Tempo Real Decorrido: <strong className="text-sky-300">{formatarTempo(Math.max(0, Math.floor((Date.now() - timestampInicio) / 1000)))}</strong>
+                    </span>
+                  )
+                )}
+              </div>
+
+            </div>
+
+            {/* LINHA 3: GABARITO MULTI-AULAS (LARGURA TOTAL EM LINHA) */}
+            <div className="w-full bg-[#0F172A] border border-[#1E293B] rounded-xl p-4 md:p-5 shadow-lg space-y-4" id="modal-row-gabarito">
+              
+              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                <div>
+                  <h4 className="text-sm font-display font-bold text-white flex items-center gap-2">
+                    <CheckSquare size={16} className="text-[#C5A059]" />
+                    Gabarito em Tempo Real Multi-Aulas
+                  </h4>
+                  <p className="text-[11px] text-[#64748B]">
+                    Alterne entre as aulas estudadas nesta sessão e registre acertos/erros individualmente para cada uma.
+                  </p>
+                </div>
+                
+                <div className="flex flex-wrap gap-2 w-full sm:w-auto justify-end">
+                  <button
+                    type="button"
+                    onClick={handleToggleLimiteQuestoes}
+                    className="min-h-[34px] sm:min-h-0 bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-[#C5A059] px-3 py-1.5 rounded-lg text-xs sm:text-[10px] font-bold font-mono border border-[#2D3748] transition-colors cursor-pointer touch-manipulation active:scale-95"
+                  >
+                    Limite: {limiteQuestoes} Q
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearGabarito}
+                    className="min-h-[34px] sm:min-h-0 bg-[#1E293B] hover:bg-[#2D3748] text-[#94A3B8] hover:text-rose-400 px-3 py-1.5 rounded-lg text-xs sm:text-[10px] font-bold font-mono border border-[#2D3748] transition-colors cursor-pointer touch-manipulation active:scale-95"
+                    title="Limpar gabarito da aula ativa"
+                  >
+                    Limpar Aula
+                  </button>
+                  {aulasFocoIds.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleClearTodosGabaritos}
+                      className="min-h-[34px] sm:min-h-0 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 px-3 py-1.5 rounded-lg text-xs sm:text-[10px] font-bold font-mono border border-rose-500/30 transition-colors cursor-pointer touch-manipulation active:scale-95"
+                      title="Limpar todas as aulas do bloco"
+                    >
+                      Limpar Todas
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Seletor de Aulas Ativas no Modo Foco (Tabs / Chips Multi-Aulas) */}
+              <div className="bg-[#0C0E12] p-3 rounded-lg border border-[#1E293B] space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B]/50 pb-2">
                     <span className="text-[10px] font-mono font-bold text-[#C5A059] uppercase tracking-wider flex items-center gap-1.5">
                       <span>Aulas no Bloco:</span>
@@ -2029,7 +4300,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                       const aulasNaoIncluidas = (materiaAtiva?.aulas || []).filter(a => !aulasFocoIds.includes(a.id));
                       if (aulasNaoIncluidas.length === 0) return null;
                       return (
-                        <div className="flex items-center gap-1.5">
+                        <div className="w-full sm:w-auto max-w-full sm:max-w-[240px] md:max-w-xs">
                           <select
                             defaultValue=""
                             onChange={(e) => {
@@ -2038,9 +4309,10 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                                 e.target.value = '';
                               }
                             }}
-                            className="bg-[#1E293B] border border-[#2D3748] rounded px-2 py-1 text-[11px] text-[#E2E8F0] outline-none font-sans cursor-pointer focus:border-[#C5A059]"
+                            className="w-full max-w-full truncate bg-[#1E293B] border border-[#2D3748] rounded px-2.5 py-1.5 text-xs sm:text-[11px] text-[#E2E8F0] outline-none font-sans cursor-pointer focus:border-[#C5A059]"
+                            title="Incluir mais uma aula da matéria a este bloco"
                           >
-                            <option value="" disabled>+ Incluir Outra Aula ao Foco...</option>
+                            <option value="" disabled>+ Adicionar Aula ao Bloco...</option>
                             {aulasNaoIncluidas.map(a => (
                               <option key={a.id} value={a.id} className="bg-[#0F172A] text-white">
                                 + Aula {a.numero.toString().padStart(2, '0')} - {a.titulo}
@@ -2074,7 +4346,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                         >
                           <button
                             type="button"
-                            onClick={() => setAulaSelecionadaId(idAula)}
+                            onClick={() => handleSelecionarAulaAtiva(idAula)}
                             className="flex items-center gap-2 cursor-pointer text-left"
                           >
                             <span className={`w-2 h-2 rounded-full ${isAtiva ? 'bg-[#C5A059] animate-pulse' : 'bg-slate-600'}`} />
@@ -2094,10 +4366,10 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                                 e.stopPropagation();
                                 handleRemoverAulaDoFoco(idAula);
                               }}
-                              className="text-slate-500 hover:text-rose-400 p-0.5 rounded transition-colors"
+                              className="min-w-[28px] min-h-[28px] flex items-center justify-center text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 p-1 rounded transition-colors touch-manipulation active:scale-90"
                               title="Remover aula deste bloco"
                             >
-                              <X size={12} />
+                              <X size={13} />
                             </button>
                           )}
                         </div>
@@ -2123,113 +4395,138 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, onSalvar
                     const aulaAtivaObj = materiaAtiva?.aulas?.find(a => a.id === aulaGabaritoAtivaId);
 
                     return (
-                      <div className="flex flex-wrap items-center justify-between text-[11px] font-mono text-slate-400 pt-1 border-t border-[#1E293B]/40">
-                        <span>
-                          Preenchendo agora: <strong className="text-[#C5A059]">Aula {aulaAtivaObj?.numero.toString().padStart(2, '0')} - {aulaAtivaObj?.titulo}</strong>
-                        </span>
-                        <span>
-                          Total Geral da Sessão: <strong className="text-white">{somaQ} Q</strong> (<strong className="text-emerald-400">+{somaAc}</strong> / <strong className="text-rose-400">-{somaErr}</strong> {somaQ > 0 ? `· ${pctGeral}%` : ''})
-                        </span>
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 text-[11px] font-mono text-slate-400 pt-1.5 border-t border-[#1E293B]/40">
+                        <div className="truncate max-w-full">
+                          Preenchendo agora: <strong className="text-[#C5A059]">Aula {aulaAtivaObj?.numero.toString().padStart(2, '0')} - {(aulaAtivaObj?.titulo || '').replace(new RegExp(`^((?:Aula\\s*0?${aulaAtivaObj?.numero}|Aula\\s*\\d+)\\s*[-–:]\\s*)+`, 'i'), '').trim() || aulaAtivaObj?.titulo}</strong>
+                        </div>
+                        <div className="shrink-0 text-slate-300">
+                          Total Geral da Sessão: <strong className="text-white">{somaQ} Q</strong> (<strong className="text-emerald-400">+{somaAc}</strong> / <strong className="text-rose-400">-{somaErr}</strong>{somaQ > 0 ? ` · ${pctGeral}%` : ''})
+                        </div>
                       </div>
                     );
                   })()}
                 </div>
 
-                {/* Painéis de Acertos e Erros empilhados verticalmente e sem rolagem interna para a Aula Ativa */}
-                <div className="flex flex-col gap-4">
-                  
-                  {/* Questões Certas */}
-                  <div className="bg-[#0F172A] border border-[#1E293B] p-4 rounded space-y-3">
-                    <div className="flex justify-between items-center border-b border-[#1E293B]/50 pb-2">
-                      <span className="text-[11px] font-mono font-bold text-emerald-400 flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                        Acertos (Aula {materiaAtiva?.aulas?.find(a => a.id === aulaGabaritoAtivaId)?.numero.toString().padStart(2, '0')})
-                      </span>
-                      <span className="font-mono text-xs font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded-full">
-                        {acertosAtuais.length}
-                      </span>
-                    </div>
-                    
-                    <div className="flex flex-wrap gap-1.5 pr-1">
-                      {Array.from({ length: limiteQuestoes }, (_, i) => i + 1).map(num => {
-                        const isActive = acertosAtuais.includes(num);
-                        return (
-                          <button
-                            key={`acerto-modal-${num}`}
-                            type="button"
-                            onClick={() => handleToggleAcerto(num)}
-                            className={`w-8 h-8 rounded-full text-[10px] font-mono font-bold transition-all flex items-center justify-center border cursor-pointer ${
-                              isActive
-                                ? 'bg-emerald-500 text-black border-emerald-400 shadow-md shadow-emerald-500/15 font-black scale-105'
-                                : 'bg-[#0C0E12] text-[#64748B] border-[#1E293B] hover:border-emerald-500/30 hover:text-emerald-400 hover:scale-[1.05]'
-                            }`}
-                          >
-                            {num}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Questões Erradas */}
-                  <div className="bg-[#0F172A] border border-[#1E293B] p-4 rounded space-y-3">
-                    <div className="flex justify-between items-center border-b border-[#1E293B]/50 pb-2">
-                      <span className="text-[11px] font-mono font-bold text-rose-400 flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-rose-500" />
-                        Erros (Aula {materiaAtiva?.aulas?.find(a => a.id === aulaGabaritoAtivaId)?.numero.toString().padStart(2, '0')})
-                      </span>
-                      <span className="font-mono text-xs font-bold text-rose-400 bg-rose-500/10 border border-rose-500/25 px-2 py-0.5 rounded-full">
-                        {errosAtuais.length}
-                      </span>
-                    </div>
-                    
-                    <div className="flex flex-wrap gap-1.5 pr-1">
-                      {Array.from({ length: limiteQuestoes }, (_, i) => i + 1).map(num => {
-                        const isActive = errosAtuais.includes(num);
-                        return (
-                          <button
-                            key={`erro-modal-${num}`}
-                            type="button"
-                            onClick={() => handleToggleErro(num)}
-                            className={`w-8 h-8 rounded-full text-[10px] font-mono font-bold transition-all flex items-center justify-center border cursor-pointer ${
-                              isActive
-                                ? 'bg-rose-500 text-white border-rose-400 shadow-md shadow-rose-500/15 font-black scale-105'
-                                : 'bg-[#0C0E12] text-[#64748B] border-[#1E293B] hover:border-rose-500/30 hover:text-rose-400 hover:scale-[1.05]'
-                            }`}
-                          >
-                            {num}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                </div>
+                {/* Registradoras de Acertos e Erros por Tópico da Aula Ativa (Modal Tela Cheia — Requisito 3 / 3.1) */}
+                {renderRegistradoraQuestoesPorTopico(true)}
 
               </div>
 
-            </div>
-
           </div>
-
         </div>
       )}
 
-      {/* 5. PÍLULA FLUTUANTE DE FOCO ATIVO (MINIMIZADO) */}
-      {!mostrarModalFoco && (rodando || segundos > 0) && (
+      {/* 5. PÍLULA FLUTUANTE DE FOCO ATIVO (MINIMIZADO — SÓ QUANDO CRONÔMETRO INLINE ESTÁ FORA DA TELA) */}
+      {!mostrarModalFoco && (rodando || segundos > 0) && (!cronometroVisivel || subAba !== 'timer') && (
         <button
           type="button"
           onClick={() => setMostrarModalFoco(true)}
-          className="fixed bottom-6 right-6 z-40 bg-[#0F172A] border border-[#C5A059]/40 hover:border-[#C5A059] text-white px-5 py-3 rounded-full shadow-xl shadow-[#C5A059]/10 flex items-center gap-2.5 transition-all duration-300 hover:scale-105 active:scale-95 group"
+          className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] md:bottom-6 right-4 md:right-6 z-[45] bg-[#0F172A] border border-[#C5A059]/40 hover:border-[#C5A059] text-white px-4 md:px-5 py-2.5 md:py-3 rounded-full shadow-xl shadow-[#C5A059]/10 flex items-center gap-2.5 transition-all duration-300 hover:scale-105 active:scale-95 group touch-manipulation"
         >
           <span className="relative flex h-3 w-3">
             <span className={`animate-ping absolute inline-flex h-full w-full rounded-full bg-[#C5A059] opacity-75 ${rodando ? '' : 'hidden'}`}></span>
             <span className="relative inline-flex rounded-full h-3 w-3 bg-[#C5A059]"></span>
           </span>
-          <span className="font-mono text-sm font-bold text-[#E2E8F0] tracking-wider">
+          <span className="font-mono text-xs sm:text-sm font-bold text-[#E2E8F0] tracking-wider">
             ⚡ Foco Ativo: <span className="text-[#C5A059]">{formatarTempo(segundos)}</span>
           </span>
         </button>
+      )}
+
+      {/* Modal de Confirmação Não-Bloqueante */}
+      {confirmDialog && (
+        <div
+          className="fixed inset-0 z-[70] bg-[#0C0E12]/80 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ciclo-confirm-dialog-title"
+          onClick={() => setConfirmDialog(null)}
+        >
+          <div
+            className="bg-[#0F172A] border border-[#1E293B] rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <h3 id="ciclo-confirm-dialog-title" className="text-base font-display font-bold text-white">
+                {confirmDialog.title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white bg-[#1E293B]"
+                aria-label="Fechar confirmação"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p className="text-sm text-slate-300 leading-relaxed">{confirmDialog.message}</p>
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="px-4 py-2 min-h-[44px] sm:min-h-0 rounded-lg bg-[#1E293B] hover:bg-[#2D3748] text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = confirmDialog.onConfirm;
+                  setConfirmDialog(null);
+                  fn();
+                }}
+                className={`px-4 py-2 min-h-[44px] sm:min-h-0 rounded-lg text-xs font-bold cursor-pointer ${
+                  confirmDialog.tone === 'danger'
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                    : 'bg-[#C5A059] hover:bg-[#d6b26a] text-black'
+                }`}
+              >
+                {confirmDialog.confirmLabel || 'Confirmar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Toast Não-Bloqueante */}
+      {toastMsg && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-4 right-4 z-[75] max-w-sm rounded-xl border px-4 py-3 shadow-2xl flex items-center gap-3 text-xs font-sans ${
+            toastMsg.type === 'error'
+              ? 'bg-rose-950/95 border-rose-500/50 text-rose-100'
+              : toastMsg.type === 'success'
+                ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-100'
+                : 'bg-[#0F172A]/95 border-[#C5A059]/50 text-slate-100'
+          }`}
+        >
+          <span className="flex-1">{toastMsg.text}</span>
+          <button
+            type="button"
+            onClick={() => setToastMsg(null)}
+            className="text-slate-300 hover:text-white p-1"
+            aria-label="Fechar aviso"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Modal de Edição Manual de Índices e Tópicos */}
+      {aulaParaEditarTopicos && (
+        <ModalEditarTopicosAula
+          aberto={!!aulaParaEditarTopicos}
+          materia={aulaParaEditarTopicos.materia}
+          aula={aulaParaEditarTopicos.aula}
+          onClose={() => setAulaParaEditarTopicos(null)}
+          onSalvar={(aulaAtualizada) => {
+            if (onAtualizarAula) {
+              onAtualizarAula(aulaParaEditarTopicos.materia.id, aulaAtualizada);
+            }
+            setAulaParaEditarTopicos(null);
+          }}
+        />
       )}
 
     </div>

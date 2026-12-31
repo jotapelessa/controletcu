@@ -73,6 +73,8 @@ export default function SupabaseAuthModal({ onClose, onSuccess }: AuthModalProps
         msg = 'Este e-mail já está cadastrado. Alterne para login abaixo.';
       } else if (msg.includes('Password should be at least')) {
         msg = 'A senha deve ter pelo menos 6 caracteres.';
+      } else if (/NetworkError|Failed to fetch|ERR_NAME_NOT_RESOLVED|Load failed|fetch/i.test(msg)) {
+        msg = 'Não foi possível conectar ao servidor Supabase configurado. Verifique sua conexão ou se o projeto Supabase em VITE_SUPABASE_URL está ativo. Seus estudos locais continuam salvos e sincronizados na rede local (http://tcu.local).';
       }
       setErrorMsg(msg);
     } finally {
@@ -81,11 +83,12 @@ export default function SupabaseAuthModal({ onClose, onSuccess }: AuthModalProps
   };
 
   return (
-    <div className="fixed inset-0 bg-[#0C0E12]/80 backdrop-blur-sm flex items-center justify-center p-4 z-[60] animate-fade-in" id="auth-modal-overlay">
-      <div className="bg-[#0F172A] border border-[#1E293B] rounded w-full max-w-md p-6 shadow-2xl relative" id="auth-modal-box">
+    <div className="fixed inset-0 bg-[#0C0E12]/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 z-[60] animate-fade-in overflow-y-auto" id="auth-modal-overlay">
+      <div className="bg-[#0F172A] border border-[#1E293B] rounded w-full max-w-md max-h-[90dvh] overflow-y-auto my-auto p-5 sm:p-6 shadow-2xl relative" id="auth-modal-box">
         <button
           onClick={onClose}
-          className="absolute top-4 right-4 text-[#64748B] hover:text-[#E2E8F0] transition-colors cursor-pointer"
+          className="absolute top-3 right-3 p-2 min-w-[38px] min-h-[38px] flex items-center justify-center text-[#64748B] hover:text-[#E2E8F0] rounded-lg hover:bg-[#1E293B] transition-colors cursor-pointer touch-manipulation active:scale-95"
+          title="Fechar"
         >
           <X size={20} />
         </button>
@@ -126,10 +129,10 @@ export default function SupabaseAuthModal({ onClose, onSuccess }: AuthModalProps
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 autoComplete="username"
-                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 pl-9 text-xs text-[#E2E8F0] placeholder-[#334155] focus:outline-none focus:border-[#C5A059] font-sans"
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 pl-9 text-base sm:text-xs min-h-[44px] sm:min-h-0 text-[#E2E8F0] placeholder-[#334155] focus:outline-none focus:border-[#C5A059] font-sans"
                 required
               />
-              <Mail size={14} className="absolute left-3 top-3 text-[#475569]" />
+              <Mail size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#475569]" />
             </div>
           </div>
 
@@ -142,17 +145,17 @@ export default function SupabaseAuthModal({ onClose, onSuccess }: AuthModalProps
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 autoComplete={isSignUp ? "new-password" : "current-password"}
-                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 pl-9 text-xs text-[#E2E8F0] placeholder-[#334155] focus:outline-none focus:border-[#C5A059] font-sans"
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 pl-9 text-base sm:text-xs min-h-[44px] sm:min-h-0 text-[#E2E8F0] placeholder-[#334155] focus:outline-none focus:border-[#C5A059] font-sans"
                 required
               />
-              <Lock size={14} className="absolute left-3 top-3 text-[#475569]" />
+              <Lock size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#475569]" />
             </div>
           </div>
 
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-2.5 bg-[#C5A059] text-black font-semibold text-xs rounded hover:bg-[#C5A059]/90 disabled:opacity-50 transition-all flex items-center justify-center gap-1.5 font-sans mt-6 cursor-pointer shadow-md shadow-[#C5A059]/10"
+            className="w-full min-h-[44px] py-2.5 bg-[#C5A059] text-black font-semibold text-xs rounded hover:bg-[#C5A059]/90 disabled:opacity-50 transition-all flex items-center justify-center gap-1.5 font-sans mt-6 cursor-pointer shadow-md shadow-[#C5A059]/10 active:scale-95 touch-manipulation"
           >
             {loading ? 'Processando...' : isSignUp ? 'Criar Cadastro' : 'Entrar na Conta'}
           </button>
@@ -177,7 +180,7 @@ export default function SupabaseAuthModal({ onClose, onSuccess }: AuthModalProps
               setErrorMsg('');
               setSuccessMsg('');
             }}
-            className="text-[#C5A059] hover:underline font-medium cursor-pointer"
+            className="py-2 px-3 min-h-[38px] inline-flex items-center justify-center rounded-lg hover:bg-[#1E293B]/50 text-[#C5A059] font-medium transition-colors cursor-pointer touch-manipulation active:scale-95"
           >
             {isSignUp ? 'Já tem uma conta? Entrar' : 'Não tem conta? Cadastre-se'}
           </button>

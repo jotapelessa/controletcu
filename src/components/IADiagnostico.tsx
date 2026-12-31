@@ -1,9 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Materia, Simulado, LogSessao, StatusAula, CicloEstudo, RevisaoEspacada, RedacaoCorrigida } from '../types';
 import { Sparkles, BarChart2, CheckCircle, RefreshCcw, BookOpen, Clock, Award, ShieldAlert, AlertTriangle, TrendingUp, RotateCcw, PenTool, Calendar } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { registrarConsumoTokens } from '../utils/geminiTokenTracker';
 import { obterHistoricoRedacoes } from '../utils/redacaoService';
+import { calcularMetricasConsolidadas } from '../utils/metricasConsolidadas';
+import { parseDiagnosticoEstruturado, buildCoachPrompt, MODELOS_GEMINI_FALLBACK } from '../utils/iaPromptUtils';
+import { getHojeBrasiliaStr, formatarDataBrasilia } from '../utils/dateUtils';
+import { obterMetaSemanalHoras } from '../utils/cronogramaUtils';
 
 
 interface IAProps {
@@ -12,10 +16,11 @@ interface IAProps {
   historico: LogSessao[];
   ciclo?: CicloEstudo | null;
   revisoes?: RevisaoEspacada[];
+  redacoes?: RedacaoCorrigida[];
   planejamentoSemanal?: any;
 }
 
-export default function IADiagnostico({ materias, simulados, historico, ciclo, revisoes = [], planejamentoSemanal }: IAProps) {
+export default function IADiagnostico({ materias, simulados, historico, ciclo, revisoes = [], redacoes = [], planejamentoSemanal }: IAProps) {
   const [loading, setLoading] = useState(false);
   const [diagnostico, setDiagnostico] = useState<string | null>(() => {
     return localStorage.getItem('superestrategico_ia_diagnostico_recente') || null;
@@ -23,181 +28,182 @@ export default function IADiagnostico({ materias, simulados, historico, ciclo, r
   const [loadingMessage, setLoadingMessage] = useState('');
   const [checklistStatus, setChecklistStatus] = useState<boolean[]>([]);
 
-  // 1. Carga Horária Periodizada (Hoje, 7 dias, 30 dias)
-  const agora = new Date();
-  const hojeStr = agora.toISOString().split('T')[0];
-  const seteDiasAtras = new Date(agora.getTime() - 7 * 24 * 60 * 60 * 1000);
-  const trintaDiasAtras = new Date(agora.getTime() - 30 * 24 * 60 * 60 * 1000);
-
-  let horasHoje = 0;
-  let horasSemana = 0;
-  let horasMes = 0;
-  let questoesHoje = 0;
-  let acertosHoje = 0;
-  let questoesSemana = 0;
-  let acertosSemana = 0;
-
-  historico.forEach(log => {
-    const dataLog = new Date(log.data);
-    const logH = log.duracaoMinutos / 60;
-    
-    // Hoje
-    if (log.data && log.data.substring(0, 10) === hojeStr) {
-      horasHoje += logH;
-      questoesHoje += (log.questoesResolvidas || 0);
-      acertosHoje += (log.questoesAcertadas || 0);
-    }
-    // 7 dias
-    if (dataLog >= seteDiasAtras) {
-      horasSemana += logH;
-      questoesSemana += (log.questoesResolvidas || 0);
-      acertosSemana += (log.questoesAcertadas || 0);
-    }
-    // 30 dias
-    if (dataLog >= trintaDiasAtras) {
-      horasMes += logH;
+  // Ciclos completos do edital fechados persistidos (ACH-F4-04)
+  const [ciclosFechadosBase, setCiclosFechadosBase] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('superestrategico_edital_ciclos_fechados');
+      return saved ? parseInt(saved, 10) : 0;
+    } catch {
+      return 0;
     }
   });
 
-  const percentualAcertosSemana = questoesSemana > 0 ? Math.round((acertosSemana / questoesSemana) * 100) : 0;
-  let horasUltimaSemana = horasSemana;
+  const [metaPadrao, setMetaPadrao] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('superestrategico_meta_assertividade');
+      const parsed = saved ? Number(saved) : NaN;
+      return Number.isFinite(parsed) && parsed >= 50 && parsed <= 100 ? Math.round(parsed) : 90;
+    } catch {
+      return 90;
+    }
+  });
 
-  // Calcular estatísticas totais para enviar e exibir
-  let totalHoras = 0;
-  let totalQuestoes = 0;
-  let totalAcertos = 0;
+  useEffect(() => {
+    const handleRemoteUpdate = () => {
+      try {
+        const saved = localStorage.getItem('superestrategico_edital_ciclos_fechados');
+        if (saved) {
+          const parsed = parseInt(saved, 10);
+          if (!isNaN(parsed)) setCiclosFechadosBase(parsed);
+        }
+        const savedMeta = localStorage.getItem('superestrategico_meta_assertividade');
+        if (savedMeta !== null) {
+          const parsedMeta = Number(savedMeta);
+          if (Number.isFinite(parsedMeta) && parsedMeta >= 50 && parsedMeta <= 100) {
+            setMetaPadrao(Math.round(parsedMeta));
+          }
+        }
+      } catch {}
+    };
+    window.addEventListener('superestrategico_config_updated', handleRemoteUpdate);
+    window.addEventListener('superestrategico_remote_sync', handleRemoteUpdate);
+    window.addEventListener('superestrategico_dashboard_config_updated', handleRemoteUpdate);
+    return () => {
+      window.removeEventListener('superestrategico_config_updated', handleRemoteUpdate);
+      window.removeEventListener('superestrategico_remote_sync', handleRemoteUpdate);
+      window.removeEventListener('superestrategico_dashboard_config_updated', handleRemoteUpdate);
+    };
+  }, []);
 
-  // 2. Pior Matéria (Ponto Crítico) e Análise de Ciclos por Matéria
+  const [redacoesHist, setRedacoesHist] = useState<RedacaoCorrigida[]>(() => {
+    try {
+      const raw = localStorage.getItem('superestrategico_redacoes_historico');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    const syncRedacoes = () => {
+      try {
+        const raw = localStorage.getItem('superestrategico_redacoes_historico');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) setRedacoesHist(parsed);
+        }
+      } catch {}
+    };
+    window.addEventListener('superestrategico_config_updated', syncRedacoes);
+    window.addEventListener('superestrategico_remote_sync', syncRedacoes);
+    window.addEventListener('superestrategico_dashboard_config_updated', syncRedacoes);
+    window.addEventListener('superestrategico_redacoes_updated', syncRedacoes);
+    window.addEventListener('storage', syncRedacoes);
+    return () => {
+      window.removeEventListener('superestrategico_config_updated', syncRedacoes);
+      window.removeEventListener('superestrategico_remote_sync', syncRedacoes);
+      window.removeEventListener('superestrategico_dashboard_config_updated', syncRedacoes);
+      window.removeEventListener('superestrategico_redacoes_updated', syncRedacoes);
+      window.removeEventListener('storage', syncRedacoes);
+    };
+  }, []);
+
+  const redacoesEfetivas = useMemo(
+    () => (redacoes && redacoes.length > 0 ? redacoes : redacoesHist),
+    [redacoes, redacoesHist]
+  );
+
+  // 1. Métricas Consolidadas (Fonte Única da Verdade com Fuso de Brasília, Simulados e Redações)
+  // NOTA DE AUDITORIA (ACH-02, ACH-04, ACH-08, ACH-11, ACH-F4-04): Unificação via calcularMetricasConsolidadas
+  const metricasConsolidadas = useMemo(
+    () => calcularMetricasConsolidadas(materias, historico, { ciclosFechadosBase, metaPadrao }, simulados, redacoesEfetivas),
+    [materias, historico, simulados, redacoesEfetivas, ciclosFechadosBase, metaPadrao]
+  );
+
+  const {
+    totalHoras,
+    totalQuestoes,
+    totalAcertos
+  } = metricasConsolidadas.geral;
+
+  const {
+    totalAulas,
+    aulasConcluidas,
+    percentualConcluido: pctEdital
+  } = metricasConsolidadas.edital;
+
+  const horasHoje = metricasConsolidadas.periodizadas.hoje.horas;
+  const questoesHoje = metricasConsolidadas.periodizadas.hoje.questoes;
+  const acertosHoje = metricasConsolidadas.periodizadas.hoje.acertos;
+
+  const horasSemana = metricasConsolidadas.periodizadas.ultimos7Dias.horas;
+  const questoesSemana = metricasConsolidadas.periodizadas.ultimos7Dias.questoes;
+  const acertosSemana = metricasConsolidadas.periodizadas.ultimos7Dias.acertos;
+  const percentualAcertosSemana = metricasConsolidadas.periodizadas.ultimos7Dias.taxaAcerto;
+  const horasUltimaSemana = horasSemana;
+
+  const horasMes = metricasConsolidadas.periodizadas.ultimos30Dias.horas;
+
+  // 2. Performance por Matéria e Pior Matéria (Ponto Crítico)
   let piorMateriaNome = "Nenhuma";
   let piorMateriaSigla = "";
   let piorMateriaAcerto = 100;
 
-  const materiasPerformance = materias.map(m => {
-    let horas = 0;
-    let questoes = 0;
-    let acertos = 0;
-    
-    m.aulas.forEach(a => {
-      questoes += (a.questoesResolvidas || 0);
-      acertos += (a.questoesAcertadas || 0);
-      horas += (a.horasEstudadas || 0);
-    });
-
-    const histMateria = historico.filter(h => h.materiaId === m.id);
-    const mHorasHist = histMateria.reduce((acc, curr) => acc + (curr.duracaoMinutos / 60), 0);
-    const mQuestHist = histMateria.reduce((acc, curr) => acc + (curr.questoesResolvidas || 0), 0);
-    const mAcertHist = histMateria.reduce((acc, curr) => acc + (curr.questoesAcertadas || 0), 0);
-
-    const finalHoras = Math.max(horas, mHorasHist);
-    const finalQuestoes = Math.max(questoes, mQuestHist);
-    const finalAcertos = Math.max(acertos, mAcertHist);
-
-    totalHoras += finalHoras;
-    totalQuestoes += finalQuestoes;
-    totalAcertos += finalAcertos;
-
-    const taxa = finalQuestoes > 0 ? (finalAcertos / finalQuestoes) * 100 : 0;
-    if (finalQuestoes > 0 && taxa < piorMateriaAcerto) {
-      piorMateriaAcerto = taxa;
+  const materiasPerformance = metricasConsolidadas.porMateria.map(m => {
+    if (m.questoes > 0 && m.taxaAcerto < piorMateriaAcerto) {
+      piorMateriaAcerto = m.taxaAcerto;
       piorMateriaNome = m.nome;
       piorMateriaSigla = m.sigla;
     }
-
-    // Ciclos da matéria: contagem de logs de estudo nas aulas da matéria
-    const ciclosContagem = m.aulas.length > 0
-      ? Math.min(...m.aulas.map(aula => histMateria.filter(h => h.aulaId === aula.id).length))
-      : 0;
-
-    const metaAcertos = m.metaAcertos !== undefined ? m.metaAcertos : (['CEX', 'AFO', 'AUD'].includes(m.sigla) ? 95 : 90);
 
     return {
       id: m.id,
       nome: m.nome,
       sigla: m.sigla,
-      horas: finalHoras,
-      questoes: finalQuestoes,
-      acertos: finalAcertos,
-      taxaAcerto: Math.round(taxa),
-      metaAcertos,
-      aulasConcluidas: m.aulas.filter(a => a.status === StatusAula.Concluido).length,
-      totalAulas: m.aulas.length,
-      ciclosContagem
+      horas: m.horas,
+      questoes: m.questoes,
+      acertos: m.acertos,
+      taxaAcerto: m.taxaAcerto,
+      metaAcertos: m.metaAcertos,
+      aulasConcluidas: m.aulasConcluidas,
+      totalAulas: m.aulasQuantidade,
+      ciclosContagem: m.ciclosContagem
     };
   });
 
-  // Estatísticas de Ciclo do Edital
-  const vezesEditalCiclado = materiasPerformance.length > 0
-    ? Math.min(...materiasPerformance.map(m => m.ciclosContagem))
-    : 0;
-  const materiasZeradas = materiasPerformance.filter(m => m.ciclosContagem === 0);
+  // ACH-35: Blindagem de edge cases no diagnóstico (0 questões ou 100% de acerto)
+  let pontoMaisVulneravelTexto = "";
+  if (totalQuestoes === 0) {
+    pontoMaisVulneravelTexto = "Nenhum registro de questões ainda no histórico";
+  } else if (piorMateriaNome === "Nenhuma" || piorMateriaAcerto === 100) {
+    pontoMaisVulneravelTexto = "Excelente assertividade inicial (100% de acerto nas matérias treinadas)";
+  } else {
+    pontoMaisVulneravelTexto = `${piorMateriaNome} (${piorMateriaSigla}) com ${Math.round(piorMateriaAcerto)}% de acerto`;
+  }
 
-  // 3. Progresso do Edital
-  let totalAulas = 0;
-  let aulasConcluidas = 0;
-  materias.forEach(m => {
-    totalAulas += m.aulas.length;
-    aulasConcluidas += m.aulas.filter(a => a.status === StatusAula.Concluido).length;
-  });
-  const pctEdital = totalAulas > 0 ? Math.round((aulasConcluidas / totalAulas) * 100) : 0;
 
-  // 4. Status de Revisões Espaçadas
+  // Estatísticas de Ciclo do Edital (ACH-F6-01: alinhado ao motor SSOT e não acusa matérias com estudo ativo como zeradas)
+  const vezesEditalCiclado = metricasConsolidadas.edital.vezesEditalCiclado;
+  const materiasZeradas = materiasPerformance.filter(
+    m => m.ciclosContagem === 0 && m.aulasConcluidas === 0 && m.questoes === 0 && m.horas === 0
+  );
+  const metaSemanalPlanejada = obterMetaSemanalHoras(planejamentoSemanal);
+
+  // 4. Status de Revisões Espaçadas (Alinhado estritamente ao fuso de Brasília e dia civil - ACH-F4-03)
+  const hojeBrasilia = getHojeBrasiliaStr();
   const revisoesPendentes = revisoes.filter(r => !r.concluida);
-  const revisoesAtrasadas = revisoesPendentes.filter(r => new Date(r.dataRevisaoAlvo).getTime() < agora.getTime());
+  const revisoesAtrasadas = revisoesPendentes.filter(r => {
+    const alvo = formatarDataBrasilia(r.dataRevisaoAlvo);
+    return alvo && alvo < hojeBrasilia;
+  });
+  const revisoesParaHoje = revisoesPendentes.filter(r => {
+    const alvo = formatarDataBrasilia(r.dataRevisaoAlvo);
+    return alvo && alvo === hojeBrasilia;
+  });
   const revisoesConcluidas = revisoes.filter(r => r.concluida);
 
-  // Parser de Seções do Diagnóstico
-  const obterDiagnosticoEstruturado = (text: string | null) => {
-    if (!text) return null;
-
-    const secoes = {
-      geral: '',
-      alerta: '',
-      recomendacoes: '',
-      passos: [] as string[]
-    };
-
-    const idxGeral = text.indexOf('[DIAGNOSTICO_GERAL]');
-    const idxAlerta = text.indexOf('[ALERTA_FRAQUEZA]');
-    const idxRecomendacoes = text.indexOf('[RECOMENDACOES]');
-    const idxPassos = text.indexOf('[PASSOS]');
-
-    if (idxGeral === -1 && idxAlerta === -1 && idxRecomendacoes === -1 && idxPassos === -1) {
-      secoes.geral = text;
-      return secoes;
-    }
-
-    const obterSubtexto = (inicioIdx: number, fimIdx: number) => {
-      if (inicioIdx === -1) return '';
-      const sub = text.substring(inicioIdx);
-      const nextLineIdx = sub.indexOf('\n');
-      const start = inicioIdx + (nextLineIdx !== -1 ? nextLineIdx + 1 : 0);
-      const end = fimIdx !== -1 ? fimIdx : text.length;
-      return text.substring(start, end).trim();
-    };
-
-    secoes.geral = obterSubtexto(idxGeral, idxAlerta !== -1 ? idxAlerta : (idxRecomendacoes !== -1 ? idxRecomendacoes : idxPassos));
-    secoes.alerta = obterSubtexto(idxAlerta, idxRecomendacoes !== -1 ? idxRecomendacoes : idxPassos);
-    secoes.recomendacoes = obterSubtexto(idxRecomendacoes, idxPassos);
-    
-    const passosTexto = obterSubtexto(idxPassos, -1);
-    if (passosTexto) {
-      const linhas = passosTexto.split('\n');
-      linhas.forEach(linha => {
-        const trimmed = linha.trim();
-        if (trimmed.startsWith('- [ ]') || trimmed.startsWith('- [x]') || trimmed.startsWith('* [ ]') || trimmed.startsWith('* [x]')) {
-          secoes.passos.push(trimmed.replace(/^[-*]\s*\[[ x]\]\s*/i, '').trim());
-        } else if (trimmed.startsWith('-') || trimmed.startsWith('*')) {
-          secoes.passos.push(trimmed.replace(/^[-*]\s*/, '').trim());
-        } else if (trimmed.length > 3 && !trimmed.startsWith('[PASSOS]')) {
-          secoes.passos.push(trimmed);
-        }
-      });
-    }
-
-    return secoes;
-  };
-
-  const secoes = obterDiagnosticoEstruturado(diagnostico);
+  // Parser Resiliente de Seções do Diagnóstico (ACH-09/10)
+  const secoes = useMemo(() => parseDiagnosticoEstruturado(diagnostico), [diagnostico]);
 
   useEffect(() => {
     if (secoes && secoes.passos.length > 0) {
@@ -248,92 +254,56 @@ export default function IADiagnostico({ materias, simulados, historico, ciclo, r
       let resultText = '';
 
       // Obter histórico de redações para enriquecer o diagnóstico
-      let redacoesHist: RedacaoCorrigida[] = [];
+      let redacoesParaEnvio = redacoesEfetivas;
       try {
-        redacoesHist = await obterHistoricoRedacoes();
+        const remotas = await obterHistoricoRedacoes();
+        if (remotas && remotas.length > 0) {
+          redacoesParaEnvio = remotas;
+          setRedacoesHist(remotas);
+        }
       } catch (e) {
         console.warn('Aviso ao carregar redações para diagnóstico:', e);
       }
 
+      const metaPadraoAtual = (() => {
+        try {
+          const saved = localStorage.getItem('superestrategico_meta_assertividade');
+          const parsed = saved ? Number(saved) : NaN;
+          return Number.isFinite(parsed) && parsed >= 50 && parsed <= 100 ? Math.round(parsed) : metaPadrao;
+        } catch {
+          return metaPadrao;
+        }
+      })();
+
+      const metricasAtualizadas = calcularMetricasConsolidadas(
+        materias,
+        historico,
+        { simulados, redacoes: redacoesParaEnvio, ciclosFechadosBase, metaPadrao: metaPadraoAtual }
+      );
+
       if (userApiKey) {
-        // Formatadores dos resumos
-        const materiasResumo = materiasPerformance.map(m => {
-        const statusMeta = m.questoes > 0 
-          ? (m.taxaAcerto >= m.metaAcertos ? `✅ Meta Atingida` : `⚠️ Abaixo da meta (${m.metaAcertos}%)`)
-          : `Sem questões`;
-        return `- **${m.nome} (${m.sigla})**: ${m.aulasConcluidas}/${m.totalAulas} aulas concluídas. Questões: ${m.questoes}, Acertos: ${m.taxaAcerto}% (Meta TCU Target: ${m.metaAcertos}%) - ${statusMeta} | Ciclos concluídos: ${m.ciclosContagem}x`;
-      }).join("\n");
-
-      const simuladosResumo = simulados && simulados.length > 0
-        ? simulados.map((s: any) => `- **${s.titulo}** (${s.data}): ${s.questoesAcertadas}/${s.totalQuestoes} acertos (${Math.round((s.questoesAcertadas/s.totalQuestoes)*100)}%)`).join("\n")
-        : "Nenhum simulado cadastrado ainda.";
-
-      const redacoesResumo = redacoesHist.length > 0
-        ? redacoesHist.slice(0, 5).map(r => `- **${r.concurso || 'TCU'}** (${r.banca || 'FGV'} - ${r.tipo}): Nota ${r.notaGlobal} | Tema: "${r.tema}" (${new Date(r.dataCriacao).toLocaleDateString('pt-BR')})`).join("\n")
-        : "Nenhuma redação discursiva realizada ainda.";
-
-      const cicloResumo = ciclo && ciclo.itens && ciclo.itens.length > 0
-        ? `Ciclo: "${ciclo.nome}", contendo ${ciclo.itens.length} matérias coordenadas. Matéria no ponteiro atual: ${ciclo.itens[ciclo.itemAtualIndice]?.materiaId || 'Início'}. Edital ciclado integralmente: ${vezesEditalCiclado} vezes. Disciplinas zeradas no ciclo: ${materiasZeradas.length > 0 ? materiasZeradas.map(m => m.sigla).join(', ') : 'Nenhuma'}.`
-        : "Ciclo de estudos não configurado.";
-
-      const revisoesResumo = `Total: ${revisoes.length} revisões cadastradas. Pendentes: ${revisoesPendentes.length}, Atrasadas (risco de curva do esquecimento): ${revisoesAtrasadas.length}, Dominadas/Concluídas: ${revisoesConcluidas.length}.`;
-
-      const cronogramaResumo = planejamentoSemanal && typeof planejamentoSemanal === 'object'
-        ? `Meta semanal de estudo: ${planejamentoSemanal.horasMetaSemanal || 119}h planejadas. Carga cumprida nos últimos 7 dias: ${horasSemana.toFixed(1)}h (${questoesSemana} questões, ${percentualAcertosSemana}% de acerto).`
-        : `Carga cumprida nos últimos 7 dias: ${horasSemana.toFixed(1)}h (${questoesSemana} questões, ${percentualAcertosSemana}% de acerto).`;
-
-      const periodizadasResumo = `- **Hoje**: ${horasHoje.toFixed(1)}h de estudo ativo, ${questoesHoje} questões resolvidas (${acertosHoje} acertos).
-- **Últimos 7 dias**: ${horasSemana.toFixed(1)}h de estudo ativo, ${questoesSemana} questões resolvidas (${percentualAcertosSemana}% de assertividade).
-- **Últimos 30 dias**: ${horasMes.toFixed(1)}h acumuladas.`;
-
-      const prompt = `Você é um Coach e Mentor altamente especializado no concurso de Auditor Federal de Controle Externo do TCU (Tribunal de Contas da União), a carreira de auditoria e controle mais exigente do país.
-Analise a telemetria integral de todas as áreas da plataforma do aluno (Painel Geral, Ciclo de Estudos, Histórico de Ciclos, Cronograma Semanal, Material do Estratégia, Revisões Espaçadas, Simulados da Banca e Redações Discursivas) e elabore um diagnóstico tático completo de alto impacto.
-
-### 1. Repartição de Horas Periodizadas (Gráfico Horizontal de Foco):
-${periodizadasResumo}
-
-### 2. Status do Ciclo de Estudos e Histórico de Ciclos:
-${cicloResumo}
-- Total de sessões/blocos de foco coordenados: ${historico.length} sessões.
-
-### 3. Índice de Acertos e Erros por Disciplina (TCU Target - 90% a 95%):
-${materiasResumo}
-- Ponto mais vulnerável no momento: ${piorMateriaNome} (${piorMateriaSigla}) com ${Math.round(piorMateriaAcerto)}% de acerto.
-- Média geral de todas as matérias: ${totalQuestoes > 0 ? Math.round((totalAcertos / totalQuestoes) * 100) : 0}% (${totalAcertos} acertos em ${totalQuestoes} questões resolvidas ao longo de ${totalHoras.toFixed(1)}h de estudo).
-
-### 4. Curva do Esquecimento e Revisões Espaçadas:
-${revisoesResumo}
-
-### 5. Cronograma Semanal e Ritmo de Execução:
-${cronogramaResumo}
-
-### 6. Simulados da Banca:
-${simuladosResumo}
-
-### 7. Mentor de Redação IA (Treinamento Discursivo):
-${redacoesResumo}
-
----
-
-### Instruções Cruciais de Estrutura da Resposta:
-Você deve estruturar seu laudo técnico exatamente com os delimitadores de tag indicados abaixo. Não coloque nenhum texto fora delas:
-
-[DIAGNOSTICO_GERAL]
-(Apresente uma análise holística da evolução do aluno. Avalie as Horas Periodizadas (Hoje vs 7 dias vs 30 dias), o ritmo no Cronograma Semanal, a velocidade de cobertura do edital e o volume de sessões coordenadas do Ciclo de Estudos. Destaque se o ritmo atual é sustentável para a aprovação no TCU.)
-
-[ALERTA_FRAQUEZA]
-(Identifique pontualmente as maiores ameaças estatísticas: matérias abaixo da meta TCU Target de 90-95%, disciplinas negligenciadas ou zeradas no ciclo, revisões espaçadas vencidas/atrasadas com quebra da curva do esquecimento e defasagem no treino discursivo de redação.)
-
-[RECOMENDACOES]
-(Forneça diretrizes práticas de engenharia de estudos: como reorganizar os blocos de 90 minutos do ciclo, calibrar as revisões atrasadas de 24h/7d/30d, elevar a assertividade nas disciplinas-chave como Controle Externo/AFO/Auditoria e equilibrar o tempo entre resolução de questões e confecção de peças/redações discursivas.)
-
-[PASSOS]
-- [ ] Passo 1
-- [ ] Passo 2
-- [ ] Passo 3
-(Defina 3 passos de ação corretiva de implementação imediata para o dia de hoje. Use estritamente o formato de tarefas do Markdown: "- [ ] Texto do passo").
-
-Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto padrão de desempenho exigido pelo TCU.`;
+      const prompt = buildCoachPrompt({
+        materias,
+        metricasConsolidadas: metricasAtualizadas,
+        historico,
+        simulados,
+        revisoes,
+        redacoes: redacoesParaEnvio,
+        ciclo,
+        planejamentoSemanal,
+        horasPeriodizadas: {
+          hoje: metricasAtualizadas.periodizadas.hoje.horas,
+          semana: metricasAtualizadas.periodizadas.ultimos7Dias.horas,
+          mes: metricasAtualizadas.periodizadas.ultimos30Dias.horas,
+          questoesHoje: metricasAtualizadas.periodizadas.hoje.questoes,
+          acertosHoje: metricasAtualizadas.periodizadas.hoje.acertos,
+          questoesSemana: metricasAtualizadas.periodizadas.ultimos7Dias.questoes,
+          acertosSemana: metricasAtualizadas.periodizadas.ultimos7Dias.acertos
+        },
+        totalHoras: metricasAtualizadas.geral.totalHoras,
+        totalQuestoes: metricasAtualizadas.geral.totalQuestoes,
+        totalAcertos: metricasAtualizadas.geral.totalAcertos
+      });
 
         const safetySettings = [
           { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
@@ -342,7 +312,8 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
           { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' }
         ];
 
-        const modelsToTry = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.1-flash-lite'];
+        // Modelos oficiais do Google GenAI: Gemini 2.5 Flash ("Argon") com fallback para cadeia resiliente (ACH-F12-05)
+        const modelsToTry = [...MODELOS_GEMINI_FALLBACK];
         let response: Response | null = null;
         let data: any = {};
         let lastError = '';
@@ -415,7 +386,7 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
           registrarConsumoTokens({
             feature: 'diagnostico',
             featureName: 'Diagnóstico de Estudos',
-            model: usedModel || 'gemini-3.5-flash',
+            model: usedModel || 'gemini-2.5-flash',
             promptTokens: data.usageMetadata.promptTokenCount,
             candidatesTokens: data.usageMetadata.candidatesTokenCount,
             totalTokens: data.usageMetadata.totalTokenCount
@@ -436,28 +407,31 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
             materias,
             simulados,
             historico,
-            totalHoras,
-            totalQuestoes,
-            totalAcertos,
+            totalHoras: metricasAtualizadas.geral.totalHoras,
+            totalQuestoes: metricasAtualizadas.geral.totalQuestoes,
+            totalAcertos: metricasAtualizadas.geral.totalAcertos,
             ciclo,
             revisoes,
+            ciclosFechadosBase,
+            metaPadrao: metaPadraoAtual,
             planejamentoSemanal,
-            redacoes: redacoesHist,
+            redacoes: redacoesParaEnvio,
             horasPeriodizadas: {
-              hoje: horasHoje,
-              semana: horasSemana,
-              mes: horasMes,
-              questoesHoje,
-              acertosHoje,
-              questoesSemana,
-              acertosSemana
+              hoje: metricasAtualizadas.periodizadas.hoje.horas,
+              semana: metricasAtualizadas.periodizadas.ultimos7Dias.horas,
+              mes: metricasAtualizadas.periodizadas.ultimos30Dias.horas,
+              questoesHoje: metricasAtualizadas.periodizadas.hoje.questoes,
+              acertosHoje: metricasAtualizadas.periodizadas.hoje.acertos,
+              questoesSemana: metricasAtualizadas.periodizadas.ultimos7Dias.questoes,
+              acertosSemana: metricasAtualizadas.periodizadas.ultimos7Dias.acertos
             }
           })
         });
 
         if (!response.ok) {
           const errData = await response.json().catch(() => ({}));
-          throw new Error(errData.error?.message || `Erro HTTP ${response.status}`);
+          const errMsg = typeof errData.error === 'string' ? errData.error : errData.error?.message;
+          throw new Error(errMsg || `Erro HTTP ${response.status}`);
         }
 
         const result = await response.json();
@@ -467,14 +441,15 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
             registrarConsumoTokens({
               feature: 'diagnostico',
               featureName: 'Diagnóstico de Estudos',
-              model: 'gemini-3.5-flash',
+              model: result.modeloUtilizado || 'gemini-2.5-flash',
               promptTokens: result.usageMetadata.promptTokenCount,
               candidatesTokens: result.usageMetadata.candidatesTokenCount,
               totalTokens: result.usageMetadata.totalTokenCount
             });
           }
         } else {
-          throw new Error(result.error || "Erro retornado do servidor de IA.");
+          const resultErrMsg = typeof result.error === 'string' ? result.error : result.error?.message;
+          throw new Error(resultErrMsg || "Erro retornado do servidor de IA.");
         }
       }
 
@@ -567,7 +542,7 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
     <div className="space-y-6" id="ia-diagnostico-root">
       
       {/* Box de Entrada de Instrução */}
-      <div className="bg-[#0F172A] border border-[#1E293B] text-white rounded p-6 shadow-md relative overflow-hidden" id="ai-coach-banner">
+      <div className="bg-[#0F172A] border border-[#1E293B] text-white rounded p-4 sm:p-6 shadow-md relative overflow-hidden" id="ai-coach-banner">
         
         {/* Adorno decorativo de fundo */}
         <div className="absolute right-0 bottom-0 opacity-10 pointer-events-none translate-x-12 translate-y-12">
@@ -590,7 +565,7 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
           <button
             onClick={triggerDiagnostic}
             disabled={loading}
-            className="px-6 py-2.5 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-bold rounded text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+            className="w-full sm:w-auto px-6 py-3 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-bold rounded text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
           >
             {loading ? (
               <>
@@ -625,27 +600,27 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
           {/* BARRA DE METRICAS RAPIDAS (ROW 1) */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4" id="ai-metricas-rapidas">
             
-            {/* Carga de Horas Periodizadas */}
+            {/* Carga de Horas Periodizadas (ACH-F6-03: semáforo alinhado ao cumprimento da meta semanal real) */}
             <div className={`p-4 rounded border flex items-center gap-3.5 ${
-              horasUltimaSemana > 50 
-                ? 'bg-rose-950/20 border-rose-500/30 text-rose-300' 
-                : horasUltimaSemana > 30 
+              horasUltimaSemana >= metaSemanalPlanejada * 0.8 
+                ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300' 
+                : horasUltimaSemana >= metaSemanalPlanejada * 0.4 
                 ? 'bg-amber-950/20 border-amber-500/30 text-amber-300' 
-                : 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300'
+                : 'bg-rose-950/20 border-rose-500/30 text-rose-300'
             }`}>
               <div className={`p-2.5 rounded-full shrink-0 ${
-                horasUltimaSemana > 50 
-                  ? 'bg-rose-500/10 text-rose-400' 
-                  : horasUltimaSemana > 30 
+                horasUltimaSemana >= metaSemanalPlanejada * 0.8 
+                  ? 'bg-emerald-500/10 text-emerald-400' 
+                  : horasUltimaSemana >= metaSemanalPlanejada * 0.4 
                   ? 'bg-amber-500/10 text-amber-400' 
-                  : 'bg-emerald-500/10 text-emerald-400'
+                  : 'bg-rose-500/10 text-rose-400'
               }`}>
-                <Clock size={16} className={horasUltimaSemana > 50 ? 'animate-pulse' : ''} />
+                <Clock size={16} className={horasUltimaSemana < metaSemanalPlanejada * 0.4 ? 'animate-pulse' : ''} />
               </div>
               <div className="font-sans">
                 <span className="text-[9px] text-[#64748B] block font-mono uppercase tracking-wider">Horas Periodizadas</span>
                 <span className="text-xs font-bold block">
-                  Hoje: {horasHoje.toFixed(1)}h • 7d: {horasSemana.toFixed(1)}h • 30d: {horasMes.toFixed(1)}h
+                  Hoje: {horasHoje.toFixed(2)}h • 7d: {horasSemana.toFixed(2)}h • 30d: {horasMes.toFixed(2)}h
                 </span>
               </div>
             </div>
@@ -658,9 +633,12 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
               <div className="font-sans">
                 <span className="text-[9px] text-[#64748B] block font-mono uppercase tracking-wider">Ponto Crítico (TCU Target)</span>
                 <span className="text-xs font-bold block">
-                  {piorMateriaSigla 
-                    ? `🔥 ${piorMateriaSigla} (${Math.round(piorMateriaAcerto)}% vs 90-95%)` 
-                    : '📚 Sem dados de acerto'
+                  {totalQuestoes === 0 
+                    ? '📚 Sem dados de acerto' 
+                    : (piorMateriaNome === "Nenhuma" || piorMateriaAcerto === 100
+                        ? '🌟 100% nas matérias treinadas'
+                        : `🔥 ${piorMateriaSigla} (${Math.round(piorMateriaAcerto)}% vs 90-95%)`
+                      )
                   }
                 </span>
               </div>
@@ -790,9 +768,9 @@ Mantenha uma linguagem incisiva, analítica, profissional e focada no mais alto 
             </span>
             <button
               onClick={triggerDiagnostic}
-              className="w-full sm:w-auto text-[11px] font-bold text-black bg-[#C5A059] hover:bg-[#C5A059]/90 px-4 py-2 rounded transition-all font-sans cursor-pointer flex items-center justify-center gap-1.5 shrink-0"
+              className="w-full sm:w-auto text-[11px] font-bold text-black bg-[#C5A059] hover:bg-[#C5A059]/90 px-5 py-2.5 rounded transition-all font-sans cursor-pointer flex items-center justify-center gap-1.5 shrink-0 min-h-[44px]"
             >
-              <RefreshCcw size={11} /> Recalcular Laudo
+              <RefreshCcw size={13} /> Recalcular Laudo
             </button>
           </div>
 

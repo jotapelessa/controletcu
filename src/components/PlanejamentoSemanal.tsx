@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Materia, StatusAula, Aula, LogSessao, CicloEstudo } from '../types';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { Materia, StatusAula, Aula, LogSessao, LogSessaoBatchItem, CicloEstudo, Simulado, RedacaoCorrigida } from '../types';
 import { 
   Calendar, 
   Clock, 
@@ -21,12 +21,19 @@ import {
   Shuffle, 
   FileText 
 } from 'lucide-react';
+import { ajustarEMesclarCiclo, obterLinhaDoTempoAulas } from '../data';
+import { obterIndiceDiaHojeBrasilia, calcularHorasSemanaAtual, obterMetaSemanalHoras, calcularComparativoSemanalPorMateria } from '../utils/cronogramaUtils';
+import { obterMetricasReconciliadasAula } from '../utils/metricasConsolidadas';
+import { getHojeBrasiliaStr } from '../utils/dateUtils';
 
 interface PlanejamentoProps {
   materias: Materia[];
   ciclo?: CicloEstudo;
+  historico?: LogSessao[];
+  simulados?: Simulado[];
+  redacoes?: RedacaoCorrigida[];
   onAtualizarAula: (materiaId: string, aulaAtualizada: Aula) => void;
-  onAdicionarLog: (novoLog: Omit<LogSessao, 'id'>) => void;
+  onAdicionarLog: (novoLog: Omit<LogSessao, 'id'> | LogSessaoBatchItem) => void;
   onSalvarCiclo?: (novoCiclo: CicloEstudo) => void;
 }
 
@@ -56,7 +63,16 @@ const DIAS_NOMES = [
   'Domingo'
 ];
 
-export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, onAdicionarLog, onSalvarCiclo }: PlanejamentoProps) {
+export default function PlanejamentoSemanal({
+  materias,
+  ciclo,
+  historico = [],
+  simulados = [],
+  redacoes = [],
+  onAtualizarAula,
+  onAdicionarLog,
+  onSalvarCiclo
+}: PlanejamentoProps) {
   // Configuração inicial com localStorage ou padrões inteligentes
   const [config, setConfig] = useState<PlanejamentoConfig>(() => {
     const saved = localStorage.getItem('superestrategico_planejamento_semanal');
@@ -86,10 +102,11 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
         if (!parsed.materiasAtivas) parsed.materiasAtivas = materias.map(m => m.id);
         if (parsed.maxMateriasPorDia === undefined) parsed.maxMateriasPorDia = 17;
         if (!parsed.minutosCustomizados) parsed.minutosCustomizados = {};
+        parsed.cargaHorariaSemanal = obterMetaSemanalHoras(parsed);
         if (!parsed.tempoPorDia) {
           parsed.tempoPorDia = {};
           const totalAtivos = parsed.diasAtivos ? parsed.diasAtivos.filter(Boolean).length : 6;
-          const minsPorDia = totalAtivos > 0 ? Math.round((parsed.cargaHorariaSemanal || 30) * 60 / totalAtivos) : 300;
+          const minsPorDia = totalAtivos > 0 ? Math.round(parsed.cargaHorariaSemanal * 60 / totalAtivos) : 300;
           parsed.diasAtivos?.forEach((ativo: boolean, idx: number) => {
             parsed.tempoPorDia[idx] = ativo ? minsPorDia : 0;
           });
@@ -127,9 +144,49 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
     };
   });
 
-  // Salvar configurações sempre que houver mudanças
+  const isRemoteUpdatingRef = useRef(false);
+
+  // Escutar atualizações remotas de planejamento (SSE e Supabase Cross-Device)
   useEffect(() => {
-    localStorage.setItem('superestrategico_planejamento_semanal', JSON.stringify(config));
+    const handleRemoteUpdate = () => {
+      try {
+        const raw = localStorage.getItem('superestrategico_planejamento_semanal');
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const currentStr = JSON.stringify(config);
+          if (raw !== currentStr) {
+            isRemoteUpdatingRef.current = true;
+            setConfig(parsed);
+          }
+        }
+      } catch (err) {
+        console.warn('Erro ao processar atualização remota do planejamento:', err);
+      }
+    };
+
+    window.addEventListener('superestrategico_planejamento_updated', handleRemoteUpdate);
+    window.addEventListener('superestrategico_remote_sync', handleRemoteUpdate);
+    window.addEventListener('storage', handleRemoteUpdate);
+    return () => {
+      window.removeEventListener('superestrategico_planejamento_updated', handleRemoteUpdate);
+      window.removeEventListener('superestrategico_remote_sync', handleRemoteUpdate);
+      window.removeEventListener('storage', handleRemoteUpdate);
+    };
+  }, [config]);
+
+  // Salvar configurações sempre que houver mudanças locais
+  useEffect(() => {
+    if (isRemoteUpdatingRef.current) {
+      isRemoteUpdatingRef.current = false;
+      return;
+    }
+    const currentRaw = localStorage.getItem('superestrategico_planejamento_semanal');
+    const novoJson = JSON.stringify(config);
+    if (currentRaw !== novoJson) {
+      localStorage.setItem('superestrategico_planejamento_semanal', novoJson);
+      window.dispatchEvent(new Event('superestrategico_config_updated'));
+    }
   }, [config]);
 
   // Estados locais para interatividades
@@ -139,6 +196,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
   const [numErros, setNumErros] = useState(0);
   const [tempoMinutosLog, setTempoMinutosLog] = useState(90);
   const [tipoEstudoLog, setTipoEstudoLog] = useState<'Teoria (PDF)' | 'Vídeo' | 'Questões' | 'Revisão' | 'Flashcards'>('Teoria (PDF)');
+  const [concluirAulaLog, setConcluirAulaLog] = useState<boolean>(false);
   const [mensagemSucesso, setMensagemSucesso] = useState('');
   // Estado para edição inline de horas manuais (materiaId -> valor digitado em minutos/sem)
   const [editandoMinutos, setEditandoMinutos] = useState<{ [materiaId: string]: string }>({});
@@ -147,10 +205,17 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
   // 1. CÁLCULO GERAL DO TEMPO DISPONÍVEL (BLINDADO CONTRA NaN)
   const totalDiasEstudo = Math.max(1, config.diasAtivos.filter(Boolean).length);
   
-  // Carga semanal validada com fallback seguro (119h)
+  // Carga semanal validada com fallback defensivo para 30h (ACH-11)
   const cargaSemanalSegura = (Number.isFinite(config.cargaHorariaSemanal) && config.cargaHorariaSemanal > 0)
     ? config.cargaHorariaSemanal
-    : 119;
+    : 30;
+
+  const hojeBrasiliaIdx = useMemo(() => obterIndiceDiaHojeBrasilia(), []);
+  const resumoSemana = useMemo(
+    () => calcularHorasSemanaAtual(historico || [], undefined, simulados, redacoes),
+    [historico, simulados, redacoes]
+  );
+
 
   // Garantir sincronização perfeita do buffer tempoPorDia com os dias ativos sem valores NaN
   const tempoPorDiaCorreto = { ...(config.tempoPorDia || {}) };
@@ -278,9 +343,24 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
     mc.porcentagem = totalMinutosEfetivos > 0 ? (mc.minutosSemanais / totalMinutosEfetivos) * 100 : 0;
   });
 
-  // SINCRONIZAÇÃO AUTOMÁTICA CONTÍNUA COM O CICLO DE ESTUDOS (100% BLINDADA CONTRA NaN)
-  // Atualiza tempoMinutos de cada slot do ciclo com a meta diária calculada no cronograma
-  const sincronizarMetasComCiclo = (cicloBase?: CicloEstudo | null) => {
+  // AUD-07: Comparativo Planejado × Realizado na Semana por Matéria (fuso Brasília + casarMateriaLog)
+  const comparativoSemanal = useMemo(() => {
+    const mapaPlanejado: Record<string, number> = {};
+    materiasComTempo.forEach(mc => {
+      mapaPlanejado[mc.materia.id] = mc.minutosSemanais;
+    });
+    return calcularComparativoSemanalPorMateria(
+      materias,
+      mapaPlanejado,
+      historico || [],
+      undefined,
+      redacoes || []
+    );
+  }, [materias, materiasComTempo, historico, redacoes]);
+
+  // SINCRONIZAÇÃO AUTOMÁTICA CONTÍNUA COM O CICLO DE ESTUDOS (100% BLINDADA CONTRA NaN E CICLOS TRUNCADOS)
+  // Garante as 17 matérias no ciclo e atualiza tempoMinutos de cada slot com a meta diária calculada no cronograma
+  const sincronizarMetasComCiclo = (cicloBase?: CicloEstudo | null, forcarOrdem = false) => {
     let targetCiclo = cicloBase || ciclo;
     if (!targetCiclo) {
       try {
@@ -290,17 +370,20 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
         console.error("Erro ao ler ciclo do localStorage:", e);
       }
     }
-    if (!targetCiclo || !targetCiclo.itens || materiasComTempo.length === 0) return;
+    if (materias.length === 0 || materiasComTempo.length === 0) return;
 
-    let houveAlteracao = false;
-    const novosItens = targetCiclo.itens.map(item => {
+    const cicloReparado = ajustarEMesclarCiclo(targetCiclo, materias, config, forcarOrdem);
+    let houveAlteracao = !targetCiclo || !targetCiclo.itens || targetCiclo.itens.length !== cicloReparado.itens.length || forcarOrdem;
+
+    const novosItens = cicloReparado.itens.map((item, idx) => {
       const mc = materiasComTempo.find(m => m.materia.id === item.materiaId);
       
       // Fallback seguro baseado no peso da disciplina se mc não for encontrado ou tiver valor inválido
       let minutosCalculados = mc?.minutosDiarios;
       if (!Number.isFinite(minutosCalculados) || (minutosCalculados || 0) <= 0) {
         const peso = (config.pesoMaterias && Number.isFinite(config.pesoMaterias[item.materiaId])) ? config.pesoMaterias[item.materiaId] : 3;
-        minutosCalculados = Math.round((peso / 61) * ((cargaSemanalSegura * 60) / totalDiasEstudo));
+        const somaPesosCalculada = materias.reduce((acc, m) => acc + (Number.isFinite(config.pesoMaterias?.[m.id]) ? config.pesoMaterias[m.id] : 3), 0) || 1;
+        minutosCalculados = Math.round((peso / somaPesosCalculada) * ((cargaSemanalSegura * 60) / totalDiasEstudo));
       }
 
       // Meta diária calculada no cronograma arredondada (mínimo de 15 minutos, garantia de inteiro finito)
@@ -308,19 +391,20 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
         ? Math.round(minutosCalculados!)
         : 60;
 
-      if (item.tempoMinutos !== tempoAlvo || !Number.isFinite(item.tempoMinutos)) {
+      const origItem = targetCiclo?.itens?.[idx];
+      if (!origItem || origItem.materiaId !== item.materiaId || origItem.tempoMinutos !== tempoAlvo || !Number.isFinite(origItem.tempoMinutos)) {
         houveAlteracao = true;
-        return {
-          ...item,
-          tempoMinutos: tempoAlvo
-        };
       }
-      return item;
+
+      return {
+        ...item,
+        tempoMinutos: tempoAlvo
+      };
     });
 
     if (houveAlteracao) {
       const cicloAtualizado = {
-        ...targetCiclo,
+        ...cicloReparado,
         itens: novosItens
       };
 
@@ -329,6 +413,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
         localStorage.setItem('superestrategico_ciclo', JSON.stringify(cicloAtualizado));
         localStorage.setItem('superestrategico_last_sync_time_raw', Date.now().toString());
         window.dispatchEvent(new Event('superestrategico_ciclo_updated'));
+        window.dispatchEvent(new Event('superestrategico_planejamento_updated'));
       } catch (e) {
         console.error("Erro ao salvar ciclo síncrono:", e);
       }
@@ -341,7 +426,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
 
   useEffect(() => {
     sincronizarMetasComCiclo();
-  }, [config.cargaHorariaSemanal, config.metaHorasDiaria, config.tipoMeta, config.diasAtivos, config.tipoDivisao, config.pesoMaterias, config.minutosCustomizados, materiasComTempo.length]);
+  }, [config.cargaHorariaSemanal, config.metaHorasDiaria, config.tipoMeta, config.diasAtivos, config.tipoDivisao, config.pesoMaterias, config.minutosCustomizados, config.distribuicaoDias, materiasComTempo.length]);
 
   // Funções de controle de override manual
   const setMinutosCustom = (materiaId: string, valor: number) => {
@@ -517,7 +602,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
     }));
   };
 
-  // Obter o tempo planejado de uma matéria em um dia específico de forma matematicamente sincronizada com o total do dia
+  // Obter o tempo planejado de uma matéria em um dia específico de forma matematicamente sincronizada com o Card 3 e o Ciclo (ACH-F5-11)
   const obterTempoMateriaNoDia = (materiaId: string, diaIdx: number, materiasDiaIds: string[]): number => {
     if (!config.diasAtivos[diaIdx]) return 0;
     if (!materiasDiaIds.includes(materiaId)) return 0;
@@ -526,23 +611,35 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
       ? tempoPorDiaCorreto[diaIdx]
       : Math.round((cargaSemanalSegura * 60) / totalDiasEstudo);
 
+    const mc = materiasComTempo.find(x => x.materia.id === materiaId);
+
+    // Se todas as matérias selecionadas estão no dia e o tempo do dia é o padrão diário, usa exatamente o minutosDiarios do Card 3
+    if (mc && materiasDiaIds.length === materiasSelecionadas.length && Math.abs(tempoDiaMinutos - Math.round(horasDiariasCalculadas * 60)) <= 2) {
+      return Math.round(mc.minutosDiarios);
+    }
+
     if (config.tipoDivisao === 'igual') {
       const divisor = materiasDiaIds.length || 1;
       return Math.round(tempoDiaMinutos / divisor);
     } else {
-      // Para 'peso' e 'blocos', alocamos proporcionalmente de acordo com o peso de cada disciplina no dia
-      const pesoMateria = Number.isFinite(config.pesoMaterias[materiaId]) ? config.pesoMaterias[materiaId] : 3;
-      const somaPesosDia = materiasDiaIds.reduce((acc, id) => acc + (Number.isFinite(config.pesoMaterias[id]) ? config.pesoMaterias[id] : 3), 0) || 1;
-      const minCalculados = (pesoMateria / somaPesosDia) * tempoDiaMinutos;
+      // Usa a proporção dos minutosSemanais já calculados no Card 3 (respeitando modo 'blocos' e 'minutosCustomizados')
+      const pesoBase = mc ? mc.minutosSemanais : (Number.isFinite(config.pesoMaterias[materiaId]) ? config.pesoMaterias[materiaId] : 3);
+      const somaBaseDia = materiasDiaIds.reduce((acc, id) => {
+        const itemMc = materiasComTempo.find(x => x.materia.id === id);
+        return acc + (itemMc ? itemMc.minutosSemanais : (Number.isFinite(config.pesoMaterias[id]) ? config.pesoMaterias[id] : 3));
+      }, 0) || 1;
+      const minCalculados = (pesoBase / somaBaseDia) * tempoDiaMinutos;
       return Number.isFinite(minCalculados) ? Math.round(minCalculados) : 60;
     }
   };
 
-  // Obter a primeira aula não concluída
+  // Obter a primeira aula não concluída usando a Linha do Tempo Unificada (ACH-F5-10)
   const obterProximaAula = (materiaId: string): Aula | null => {
     const m = materias.find(x => x.id === materiaId);
     if (!m) return null;
-    return m.aulas.find(a => a.status !== StatusAula.Concluido) || null;
+    const tl = obterLinhaDoTempoAulas(m, historico);
+    if (tl.totalConcluidas >= tl.totalAulas && tl.totalAulas > 0) return null;
+    return tl.aulaAtual || m.aulas.find(a => a.status !== StatusAula.Concluido) || null;
   };
 
   // Helper para formatar tempo amigável
@@ -554,13 +651,14 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
     return `${h}h ${m}m`;
   };
 
-  // Lógica para registrar uma sessão rápida diretamente do cronograma
+  // Lógica para registrar uma sessão rápida diretamente do cronograma (ACH-F7-05)
   const abrirSessaoRapidaLog = (materiaId: string, aula: Aula, tempoMinutosDefault?: number) => {
     setAulaParaLog({ materiaId, aula });
     setNumAcertos(0);
     setNumErros(0);
     setTempoMinutosLog(tempoMinutosDefault || config.tamanhoBlocoMinutos);
     setTipoEstudoLog('Teoria (PDF)');
+    setConcluirAulaLog(aula.status === StatusAula.Concluido);
   };
 
   const handleSalvarSessaoRapida = (e: React.FormEvent) => {
@@ -568,15 +666,27 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
     if (!aulaParaLog) return;
 
     onAdicionarLog({
-      data: new Date().toISOString(),
-      materiaId: aulaParaLog.materiaId,
-      aulaId: aulaParaLog.aula.id,
-      duracaoMinutos: tempoMinutosLog,
-      questoesResolvidas: numAcertos + numErros,
-      questoesAcertadas: numAcertos,
-      questoesErradas: numErros,
-      tipo: tipoEstudoLog,
-      comentarios: `Estudo concluído via Planejador Semanal.`
+      log: {
+        data: new Date().toISOString(),
+        materiaId: aulaParaLog.materiaId,
+        aulaId: aulaParaLog.aula.id,
+        duracaoMinutos: tempoMinutosLog,
+        questoesResolvidas: Math.max(0, numAcertos) + Math.max(0, numErros),
+        questoesAcertadas: Math.max(0, numAcertos),
+        questoesErradas: Math.max(0, numErros),
+        tipo: tipoEstudoLog,
+        progressoPercentual: concluirAulaLog ? 100 : Math.max(50, aulaParaLog.aula.progressoPercentual || 0),
+        comentarios: `Estudo concluído via Planejador Semanal.`
+      },
+      aulaUpdate: {
+        materiaId: aulaParaLog.materiaId,
+        aulaId: aulaParaLog.aula.id,
+        status: concluirAulaLog ? StatusAula.Concluido : StatusAula.LendoPDF,
+        progressoPercentual: concluirAulaLog ? 100 : Math.max(50, aulaParaLog.aula.progressoPercentual || 0),
+        topicos: concluirAulaLog && aulaParaLog.aula.topicos
+          ? aulaParaLog.aula.topicos.map(t => ({ ...t, concluido: true }))
+          : aulaParaLog.aula.topicos
+      }
     });
 
     setAulaParaLog(null);
@@ -589,7 +699,9 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
       const aulaAtualizada: Aula = {
         ...aula,
         status: StatusAula.Concluido,
-        dataConclusao: new Date().toISOString().split('T')[0]
+        progressoPercentual: 100,
+        topicos: aula.topicos ? aula.topicos.map(t => ({ ...t, concluido: true })) : aula.topicos,
+        dataConclusao: getHojeBrasiliaStr()
       };
       onAtualizarAula(materiaId, aulaAtualizada);
       
@@ -616,7 +728,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
         <div className="lg:col-span-5 space-y-6" id="planning-inputs-column">
           
           {/* CARD 1: CARGA HORÁRIA E METAS */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded-sm shadow-sm space-y-5" id="card-horaria-config">
+          <div className="bg-[#0F172A] border border-[#1E293B] p-3.5 sm:p-5 rounded-sm shadow-sm space-y-5" id="card-horaria-config">
             <h3 className="text-sm font-display font-medium text-[#C5A059] border-b border-[#1E293B] pb-3 flex items-center gap-2">
               <Calculator size={18} /> Configure sua Rotina Semanal
             </h3>
@@ -669,10 +781,10 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                     }}
                     className="w-full h-1.5 bg-[#0C0E12] rounded-lg appearance-none cursor-pointer accent-[#C5A059]"
                   />
-                  <div className="flex gap-2 justify-between text-[10px] text-[#64748B]">
-                    <span>Trabalho/Pouco Tempo (15h)</span>
+                  <div className="flex flex-wrap gap-1 justify-between text-[10px] text-[#64748B]">
+                    <span>Trabalho<span className="hidden sm:inline">/Pouco Tempo</span> (15h)</span>
                     <span>Regular (40h)</span>
-                    <span>Meta Monstro Máxima (168h)</span>
+                    <span>Meta Monstro<span className="hidden sm:inline"> Máxima</span> (168h)</span>
                   </div>
                 </div>
               ) : (
@@ -702,10 +814,10 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                      }}
                      className="w-full h-1.5 bg-[#0C0E12] rounded-lg appearance-none cursor-pointer accent-[#C5A059]"
                    />
-                  <div className="flex gap-2 justify-between text-[10px] text-[#64748B]">
-                    <span>Concurseiro Trabalhador (3h)</span>
-                    <span>Padrão Exclusivo (8h)</span>
-                    <span>Foco Extremo Máximo (24h)</span>
+                  <div className="flex flex-wrap gap-1 justify-between text-[10px] text-[#64748B]">
+                    <span><span className="hidden sm:inline">Concurseiro </span>Trabalhador (3h)</span>
+                    <span>Padrão<span className="hidden sm:inline"> Exclusivo</span> (8h)</span>
+                    <span>Foco Extremo<span className="hidden sm:inline"> Máximo</span> (24h)</span>
                   </div>
                 </div>
               )}
@@ -721,12 +833,12 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                         key={idx}
                         type="button"
                         onClick={() => toggleDiaAtivo(idx)}
-                        className={`py-1.5 rounded-sm border font-mono font-bold text-xs flex flex-col items-center justify-center cursor-pointer transition-all ${ativo ? 'bg-[#C5A059]/10 text-[#C5A059] border-[#C5A059]/40 shadow-xs' : 'bg-[#0C0E12] text-[#475569] border-[#1E293B]'}`}
+                        className={`min-h-[44px] py-2 rounded-sm border font-mono font-bold text-xs flex flex-col items-center justify-center cursor-pointer transition-all touch-manipulation active:scale-95 ${ativo ? 'bg-[#C5A059]/10 text-[#C5A059] border-[#C5A059]/40 shadow-xs' : 'bg-[#0C0E12] text-[#475569] border-[#1E293B]'}`}
                         title={DIAS_NOMES[idx]}
                       >
                         <span>{letra}</span>
                         <span className="text-[7px] uppercase mt-0.5 font-sans font-light">
-                          {idx === 0 ? 'Seg' : idx === 1 ? 'Ter' : idx === 2 ? 'Qui' : idx === 3 ? 'Qua' : idx === 4 ? 'Sex' : idx === 5 ? 'Sáb' : 'Dom'}
+                          {idx === 0 ? 'Seg' : idx === 1 ? 'Ter' : idx === 2 ? 'Qua' : idx === 3 ? 'Qui' : idx === 4 ? 'Sex' : idx === 5 ? 'Sáb' : 'Dom'}
                         </span>
                       </button>
                     );
@@ -746,11 +858,35 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                 </div>
               </div>
 
+              {/* ACH-32: Cumprimento na Semana Atual (Estudo + Simulados + Redações) */}
+              <div className="bg-[#0C0E12] border border-[#1E293B] p-3 text-xs space-y-2 rounded-sm" id="progresso-semana-box">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
+                    <span className="text-[#94A3B8] font-sans">Realizado na Semana:</span>
+                  </div>
+                  <div className="text-right">
+                    <strong className="text-emerald-400 font-mono text-xs block">
+                      {resumoSemana.horasRealizadas.toFixed(2)}h de {cargaSemanalSegura}h ({Math.min(100, Math.round((resumoSemana.horasRealizadas / cargaSemanalSegura) * 100))}%)
+                    </strong>
+                    <span className="text-[10px] text-[#64748B] block font-mono">
+                      {resumoSemana.questoesResolvidas} questões ({resumoSemana.taxaAcerto}% acertos)
+                    </span>
+                  </div>
+                </div>
+                <div className="w-full bg-[#1E293B] h-1.5 rounded-full overflow-hidden">
+                  <div 
+                    className="bg-emerald-500 h-full rounded-full transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.round((resumoSemana.horasRealizadas / cargaSemanalSegura) * 100))}%` }}
+                  />
+                </div>
+              </div>
+
             </div>
           </div>
 
           {/* CARD 2: ASSUNTOS, ESCOPO E PESOS DAS MATÉRIAS */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded-sm shadow-sm space-y-4" id="card-pesos-config">
+          <div className="bg-[#0F172A] border border-[#1E293B] p-3.5 sm:p-5 rounded-sm shadow-sm space-y-4" id="card-pesos-config">
             <h3 className="text-sm font-display font-medium text-[#C5A059] border-b border-[#1E293B] pb-3 flex items-center gap-2">
               <Sliders size={18} /> Escopo & Peso das Disciplinas
             </h3>
@@ -963,7 +1099,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                                     setEditandoMinutos(prev => { const n = {...prev}; delete n[mc.materia.id]; return n; });
                                   }
                                 }}
-                                className="w-[72px] bg-[#0C0E12] border border-[#C5A059] rounded px-2 py-1 text-xs text-white font-mono outline-none focus:ring-1 focus:ring-[#C5A059]"
+                                className="w-[72px] bg-[#0C0E12] border border-[#C5A059] rounded px-2 py-1 text-base sm:text-xs text-white font-mono outline-none focus:ring-1 focus:ring-[#C5A059]"
                                 placeholder="min/sem"
                                 title="Minutos por semana"
                               />
@@ -1025,6 +1161,80 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
             )}
           </div>
 
+          {/* CARD 3.5 (AUD-07): COMPARATIVO PLANEJADO × REALIZADO NA SEMANA POR MATÉRIA */}
+          <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded-sm shadow-sm space-y-4" id="card-comparativo-semanal-materias">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#1E293B]">
+              <h3 className="text-sm font-display font-medium text-white flex items-center gap-2">
+                <CheckCircle2 size={18} className="text-emerald-400" /> Planejado × Realizado na Semana por Matéria
+              </h3>
+              <span className="text-[11px] text-[#94A3B8] font-mono">
+                {comparativoSemanal.inicioSemanaStr.slice(5).split('-').reverse().join('/')} a {comparativoSemanal.fimSemanaStr.slice(5).split('-').reverse().join('/')} •{' '}
+                <strong className="text-emerald-400">{formatarTempo(comparativoSemanal.totalMinutosRealizados)}</strong>
+                {' / '}
+                <strong className="text-white">{formatarTempo(comparativoSemanal.totalMinutosPlanejados)}</strong>
+              </span>
+            </div>
+
+            {comparativoSemanal.itens.length > 0 ? (
+              <div className="space-y-2">
+                <div className="grid grid-cols-[minmax(0,1fr)_56px_56px_74px] sm:grid-cols-[minmax(0,1fr)_82px_82px_96px] gap-2 text-[10px] font-mono border-b border-[#1E293B] pb-2 text-[#64748B] uppercase tracking-wider">
+                  <span>Matéria</span>
+                  <span className="text-right">Planejado</span>
+                  <span className="text-right">Realizado</span>
+                  <span className="text-right">Saldo</span>
+                </div>
+
+                <div className="divide-y divide-[#1E293B]/40">
+                  {comparativoSemanal.itens.map(item => {
+                    const atingiuMeta = item.minutosPlanejados > 0 && item.minutosRealizados >= item.minutosPlanejados;
+                    const diffAbs = Math.abs(item.diferencaMinutos);
+                    const barraPct = Math.min(100, item.percentualCumprido);
+                    return (
+                      <div key={item.materiaId} className="py-2 space-y-1.5" id={`row-comparativo-${item.materiaId}`}>
+                        <div className="grid grid-cols-[minmax(0,1fr)_56px_56px_74px] sm:grid-cols-[minmax(0,1fr)_82px_82px_96px] gap-2 items-center text-xs">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: item.cor }} />
+                            <span className="font-bold text-white shrink-0">{item.sigla}</span>
+                            <span className="text-[#94A3B8] text-[11px] truncate">{item.nome}</span>
+                          </div>
+                          <span className="text-right font-mono text-[#CBD5E1] text-[11px] whitespace-nowrap">
+                            {formatarTempo(item.minutosPlanejados)}
+                          </span>
+                          <span className={`text-right font-mono font-bold text-[11px] whitespace-nowrap ${item.minutosRealizados > 0 ? 'text-emerald-400' : 'text-[#64748B]'}`}>
+                            {formatarTempo(item.minutosRealizados)}
+                          </span>
+                          <span className={`text-right font-mono text-[10px] font-bold leading-tight whitespace-nowrap ${
+                            atingiuMeta
+                              ? 'text-emerald-400'
+                              : item.diferencaMinutos < 0
+                                ? 'text-amber-400'
+                                : 'text-[#94A3B8]'
+                          }`}>
+                            {item.diferencaMinutos >= 0 ? '+' : '-'}{formatarTempo(diffAbs)}
+                            <span className="block sm:inline sm:ml-1 text-[9px] sm:text-[10px] opacity-80">({item.percentualCumprido}%)</span>
+                          </span>
+                        </div>
+                        <div className="w-full bg-[#0C0E12] h-1 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${atingiuMeta ? 'bg-emerald-500' : ''}`}
+                            style={{
+                              width: `${barraPct}%`,
+                              backgroundColor: atingiuMeta ? undefined : item.cor
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="text-center py-4 text-[#64748B] text-xs">
+                Nenhuma matéria planejada ou estudada nesta semana ainda.
+              </div>
+            )}
+          </div>
+
           {/* CARD 4: CRONOGRAMA DE ESCALA DE ESTUDOS DE 7 DIAS */}
           <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded-sm shadow-sm space-y-4" id="card-cronograma-semanal">
             
@@ -1036,11 +1246,11 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                 <p className="text-[11px] text-[#64748B]">Organize o que estudar cada dia de acordo com as aulas reais pendentes.</p>
               </div>
 
-              <div className="flex gap-2">
+              <div className="flex gap-2 w-full sm:w-auto justify-end">
                 <button
                   type="button"
                   onClick={handleAutoDistribuir}
-                  className="px-3.5 py-1.5 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-semibold text-xs flex items-center justify-center gap-1.5 rounded cursor-pointer transition-colors"
+                  className="w-full sm:w-auto px-4 py-2 bg-[#C5A059] hover:bg-[#C5A059]/90 text-black font-bold text-xs flex items-center justify-center gap-1.5 rounded-lg cursor-pointer transition-all active:scale-95 touch-manipulation min-h-[40px] sm:min-h-0"
                   title="Alocar com algoritmo com base nos pesos das matérias"
                 >
                   <Shuffle size={13} /> Auto-Distribuir
@@ -1054,17 +1264,29 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                 const ativo = config.diasAtivos[diaIdx];
                 const materiasDiaIds = config.distribuicaoDias[diaIdx] || [];
                 const editandoEsteDia = diaAtivoEdicao === diaIdx;
+                const ehHoje = diaIdx === hojeBrasiliaIdx;
 
                 return (
                   <div 
                     key={diaIdx} 
-                    className={`border transition-all rounded overflow-hidden shadow-xs ${ativo ? 'bg-[#0C0E12]/40 border-[#1E293B]' : 'bg-[#000000]/10 border-[#1E293B]/20 opacity-40'}`}
+                    className={`border transition-all rounded overflow-hidden shadow-xs ${
+                      ehHoje
+                        ? 'border-[#C5A059]/60 ring-1 ring-[#C5A059]/30 bg-[#0C0E12]/80'
+                        : (ativo ? 'bg-[#0C0E12]/40 border-[#1E293B]' : 'bg-[#000000]/10 border-[#1E293B]/20 opacity-40')
+                    }`}
                   >
                     {/* Cabeçalho do Dia */}
-                    <div className="p-3.5 flex justify-between items-center bg-[#0F172A]/80 border-b border-[#1E293B]/50">
+                    <div className={`p-3.5 flex justify-between items-center border-b border-[#1E293B]/50 ${ehHoje ? 'bg-[#C5A059]/10' : 'bg-[#0F172A]/80'}`}>
                       <div className="flex items-center space-x-3">
-                        <div className={`w-2 h-2 rounded-full ${ativo ? 'bg-[#C5A059]' : 'bg-[#475569]'}`} />
-                        <h4 className={`text-xs font-bold leading-none ${ativo ? 'text-white' : 'text-[#64748B]'}`}>{nomeDia}</h4>
+                        <div className={`w-2 h-2 rounded-full ${ehHoje ? 'bg-[#C5A059] animate-pulse' : (ativo ? 'bg-[#C5A059]' : 'bg-[#475569]')}`} />
+                        <h4 className={`text-xs font-bold leading-none flex items-center gap-1.5 ${ativo ? 'text-white' : 'text-[#64748B]'}`}>
+                          {nomeDia}
+                          {ehHoje && (
+                            <span className="text-[8px] font-mono font-bold uppercase tracking-wider text-black bg-[#C5A059] px-1.5 py-0.5 rounded">
+                              Hoje
+                            </span>
+                          )}
+                        </h4>
                         {ativo && (
                           <span className="text-[9px] font-mono text-[#64748B] bg-[#1E293B] px-1.5 py-0.5 rounded border border-[#1E293B]">
                             {materiasDiaIds.length} matérias
@@ -1077,7 +1299,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                           <button
                             type="button"
                             onClick={() => abrirEdicaoDia(diaIdx)}
-                            className={`px-2.5 py-1 rounded text-[10px] font-serif italic border transition-colors cursor-pointer ${editandoEsteDia ? 'bg-[#C5A059]/10 text-[#C5A059] border-[#C5A059]/40' : 'bg-[#1E293B] text-[#94A3B8] border-[#2D3748] hover:text-white'}`}
+                            className={`px-3 py-1.5 min-h-[34px] rounded-md text-xs font-serif italic border transition-colors cursor-pointer touch-manipulation active:scale-95 flex items-center justify-center ${editandoEsteDia ? 'bg-[#C5A059]/10 text-[#C5A059] border-[#C5A059]/40' : 'bg-[#1E293B] text-[#94A3B8] border-[#2D3748] hover:text-white'}`}
                           >
                             {editandoEsteDia ? 'Fechar' : 'Ajustar Matérias'}
                           </button>
@@ -1100,7 +1322,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                                 key={m.id}
                                 type="button"
                                 onClick={() => toggleMateriaNoDia(diaIdx, m.id)}
-                                className={`px-2 py-1.5 rounded-sm text-[10px] font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 ${inserida ? 'bg-white text-black border-white' : 'bg-[#1E293B] text-[#94A3B8] border-[#2D3748] hover:text-white'}`}
+                                className={`px-2.5 py-1.5 min-h-[34px] rounded-md text-xs font-mono font-bold border transition-all cursor-pointer flex items-center gap-1 touch-manipulation active:scale-95 ${inserida ? 'bg-white text-black border-white' : 'bg-[#1E293B] text-[#94A3B8] border-[#2D3748] hover:text-white'}`}
                                 style={{ borderLeft: inserida ? `3px solid ${m.cor}` : `3px solid ${m.cor}` }}
                               >
                                 {inserida && <Check size={10} />}
@@ -1142,7 +1364,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                                 cargaHorariaSemanal: Math.round(somaCargaMinutos / 60)
                               }));
                             }}
-                            className="h-1 bg-[#1E293B] rounded-lg appearance-none cursor-pointer accent-[#C5A059] flex-1 sm:w-40"
+                            className="h-2 sm:h-1 py-3 sm:py-2 min-h-[38px] sm:min-h-0 bg-transparent rounded-lg appearance-none cursor-pointer accent-[#C5A059] flex-1 sm:w-40 touch-pan-x"
                           />
                           <div className="flex gap-1 shrink-0">
                             {[120, 240, 360, 480].map((mins) => (
@@ -1161,7 +1383,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                                     cargaHorariaSemanal: Math.round(somaCargaMinutos / 60)
                                   }));
                                 }}
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-mono border transition-all cursor-pointer ${tempoPorDiaCorreto[diaIdx] === mins ? 'bg-[#C5A059] text-black border-[#C5A059] font-bold' : 'bg-[#1E293B] text-[#64748B] border-[#2D3748] hover:text-[#94A3B8]'}`}
+                                className={`min-w-[34px] min-h-[34px] px-2 py-1 rounded-md text-xs font-mono border transition-all cursor-pointer touch-manipulation active:scale-95 flex items-center justify-center ${tempoPorDiaCorreto[diaIdx] === mins ? 'bg-[#C5A059] text-black border-[#C5A059] font-bold' : 'bg-[#1E293B] text-[#64748B] border-[#2D3748] hover:text-[#94A3B8]'}`}
                               >
                                 {mins / 60}h
                               </button>
@@ -1180,15 +1402,16 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                             const m = mc?.materia || materias.find(x => x.id === mId);
                             if (!m) return null;
 
-                            // Pesquisa da proxima aula real pendente no edital do Estratégia
+                            // Pesquisa da proxima aula real pendente no edital do Estratégia e linha do tempo completa
                             const proximaAula = obterProximaAula(m.id);
+                            const tlMat = obterLinhaDoTempoAulas(m, historico);
 
                             return (
                               <div key={m.id} className="p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
                                 
                                 {/* Info da Matéria */}
-                                <div className="space-y-1.5 md:max-w-xs xl:max-w-md">
-                                  <div className="flex items-center gap-2">
+                                <div className="space-y-1.5 md:max-w-xs xl:max-w-md min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
                                     <span className="text-[9px] font-mono font-black uppercase px-1.5 py-0.5 rounded text-black shadow-xs" style={{ backgroundColor: m.cor }}>
                                       {m.sigla}
                                     </span>
@@ -1196,24 +1419,63 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                                     <span className="text-[10px] text-[#C5A059] font-mono font-bold font-sans">
                                       ⏱️ {formatarTempo(obterTempoMateriaNoDia(m.id, diaIdx, materiasDiaIds))}
                                     </span>
+                                    <span className="text-[9px] font-mono text-slate-400 bg-[#0C0E12] px-1.5 py-0.5 rounded border border-[#1E293B]">
+                                      {tlMat.totalEstudadas}/{tlMat.totalAulas} aulas
+                                    </span>
+                                    {tlMat.totalTopicos > 0 && (
+                                      <span className="text-[9px] font-mono text-indigo-300 bg-indigo-500/10 px-1.5 py-0.5 rounded border border-indigo-500/20" title={`Progresso de Tópicos na Disciplina: ${tlMat.topicosConcluidos} concluídos de ${tlMat.totalTopicos} (faltam ${tlMat.topicosRestantes})`}>
+                                        📑 {tlMat.topicosConcluidos}/{tlMat.totalTopicos} tópicos ({tlMat.percentualTopicos}%)
+                                      </span>
+                                    )}
                                   </div>
 
-                                  {/* PRÓXIMA AULA DETALHE */}
+                                  {/* LINHA DO TEMPO DE AULAS (ANTERIOR -> ATUAL -> FUTURA) */}
                                   {proximaAula ? (
-                                    <div className="flex flex-col gap-0.5 pl-1.5 border-l-2 border-[#1E293B]">
-                                      <span className="text-[10px] text-[#64748B] font-mono">PRÓXIMA META DO EDITAL:</span>
-                                      <p className="text-[11px] text-[#E2E8F0] font-sans truncate font-medium max-w-[300px]" title={proximaAula.titulo}>
-                                        Aula {proximaAula.numero.toString().padStart(2, '0')} - {proximaAula.titulo}
-                                      </p>
+                                    <div className="flex flex-col gap-1 pl-2 border-l-2 border-[#1E293B] text-[10px] font-mono">
+                                      <div className="flex items-center gap-1.5 text-slate-400 truncate min-w-0">
+                                        <span className="text-emerald-400 font-bold shrink-0">✓ Anterior:</span>
+                                        <span className="truncate" title={tlMat.ultimaAulaEstudada ? `Aula ${tlMat.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} - ${tlMat.ultimaAulaEstudada.aula.titulo}` : 'Nenhuma aula concluída ainda'}>
+                                          {tlMat.ultimaAulaEstudada
+                                            ? `Aula ${tlMat.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} (${tlMat.ultimaAulaEstudada.aula.titulo})`
+                                            : 'Nenhuma (iniciando da Aula 00)'}
+                                        </span>
+                                      </div>
+
+                                      <div className="flex items-center gap-1.5 text-[#E2E8F0] truncate min-w-0">
+                                        <span className="text-[#C5A059] font-bold shrink-0">🎯 Atual:</span>
+                                        <span className="font-sans font-semibold text-white truncate" title={`Aula ${proximaAula.numero.toString().padStart(2, '0')} - ${proximaAula.titulo}`}>
+                                          Aula {proximaAula.numero.toString().padStart(2, '0')} - {proximaAula.titulo}
+                                        </span>
+                                        {Array.isArray(proximaAula.topicos) && proximaAula.topicos.length > 0 && (() => {
+                                          const totT = proximaAula.topicos.length;
+                                          const concT = proximaAula.topicos.filter(t => t.concluido).length;
+                                          const restT = totT - concT;
+                                          return concT > 0 && restT > 0 ? (
+                                            <span className="text-[9px] font-mono text-amber-300 bg-amber-500/15 border border-amber-500/30 px-1 py-0.5 rounded shrink-0">
+                                              {concT}/{totT} tópicos (faltam {restT})
+                                            </span>
+                                          ) : null;
+                                        })()}
+                                      </div>
+
+                                      <div className="flex items-center gap-1.5 text-slate-400 truncate min-w-0">
+                                        <span className="text-sky-400 font-bold shrink-0">⏭ Próxima:</span>
+                                        <span className="truncate" title={tlMat.proximaAulaFutura ? `Aula ${tlMat.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${tlMat.proximaAulaFutura.titulo}` : 'Última aula da disciplina'}>
+                                          {tlMat.proximaAulaFutura
+                                            ? `Aula ${tlMat.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${tlMat.proximaAulaFutura.titulo}`
+                                            : 'Última aula do edital nesta matéria'}
+                                        </span>
+                                      </div>
+
                                       <div className="flex items-center gap-2 mt-0.5 text-[9px] text-[#64748B]">
                                         <span className="uppercase text-[8px] bg-[#1E293B] px-1 rounded font-mono font-bold text-[#94A3B8]">{proximaAula.status}</span>
                                         <span>•</span>
-                                        <span>{proximaAula.horasEstudadas.toFixed(1)}h acumuladas</span>
+                                        <span>{obterMetricasReconciliadasAula(proximaAula, historico).horasEstudadas.toFixed(1)}h acumuladas</span>
                                       </div>
                                     </div>
                                   ) : (
                                     <p className="text-[11px] text-emerald-400 font-sans pl-1.5 border-l-2 border-emerald-950/20 font-bold flex items-center gap-1">
-                                      <CheckCircle2 size={11} /> Matéria 100% Concluída no Estratégia!
+                                      <CheckCircle2 size={11} /> Matéria 100% Concluída no Estratégia! ({tlMat.totalConcluidas}/{tlMat.totalAulas} aulas)
                                     </p>
                                   )}
                                 </div>
@@ -1265,8 +1527,8 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
 
       {/* MODAL DE REGISTRO RÁPIDO DO CRONOGRAMA */}
       {aulaParaLog && (
-        <div className="fixed inset-0 bg-[#0C0E12]/80 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fade-in" id="cronograma-rapido-modal">
-          <div className="bg-[#0F172A] border border-[#1E293B] rounded-sm max-w-md w-full p-6 shadow-2xl relative space-y-4 animate-scale-up">
+        <div className="fixed inset-0 bg-[#0C0E12]/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-fade-in overflow-y-auto" id="cronograma-rapido-modal">
+          <div className="bg-[#0F172A] border border-[#1E293B] rounded-sm max-w-md w-full max-h-[90dvh] overflow-y-auto p-4 sm:p-6 shadow-2xl relative space-y-4 animate-scale-up my-auto">
             
             <div className="flex justify-between items-start border-b border-[#1E293B] pb-3">
               <div>
@@ -1296,7 +1558,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                     min="1"
                     value={tempoMinutosLog}
                     onChange={(e) => setTempoMinutosLog(parseInt(e.target.value) || 0)}
-                    className="w-full bg-[#0C0E12] border border-[#2D3748] rounded px-3 py-2 text-xs font-bold font-mono text-white outline-none focus:border-[#C5A059]"
+                    className="w-full bg-[#0C0E12] border border-[#2D3748] rounded px-3 py-2 text-base sm:text-xs font-bold font-mono text-white outline-none focus:border-[#C5A059]"
                     required
                   />
                 </div>
@@ -1306,7 +1568,7 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                   <select
                     value={tipoEstudoLog}
                     onChange={(e: any) => setTipoEstudoLog(e.target.value)}
-                    className="w-full bg-[#0C0E12] border border-[#2D3748] rounded px-3 py-2 text-xs text-[#E2E8F0] outline-none"
+                    className="w-full bg-[#0C0E12] border border-[#2D3748] rounded px-3 py-2 text-base sm:text-xs text-[#E2E8F0] outline-none"
                   >
                     <option value="Teoria (PDF)">Teoria (PDF)</option>
                     <option value="Vídeo">Vídeo Aula</option>
@@ -1317,31 +1579,41 @@ export default function PlanejamentoSemanal({ materias, ciclo, onAtualizarAula, 
                 </div>
               </div>
 
-              {/* Se for questões, permitir adicionar acertos / erros */}
-              {tipoEstudoLog === 'Questões' && (
-                <div className="grid grid-cols-2 gap-3 bg-[#0C0E12] p-3 rounded border border-[#1E293B] animate-slide-up">
-                  <div className="space-y-1">
-                    <label className="text-[9px] font-mono font-bold text-emerald-400 uppercase block">Acertos</label>
-                    <input 
-                      type="number" 
-                      min="0"
-                      value={numAcertos}
-                      onChange={(e) => setNumAcertos(parseInt(e.target.value) || 0)}
-                      className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-1.5 text-xs text-center font-bold font-mono text-emerald-400 focus:border-[#C5A059] outline-none"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[9px] font-mono font-bold text-rose-400 uppercase block">Erros</label>
-                    <input 
-                      type="number" 
-                      min="0"
-                      value={numErros}
-                      onChange={(e) => setNumErros(parseInt(e.target.value) || 0)}
-                      className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-1.5 text-xs text-center font-bold font-mono text-rose-400 focus:border-[#C5A059] outline-none"
-                    />
-                  </div>
+              {/* Permitir adicionar acertos / erros em qualquer formato de estudo + opção de concluir aula (ACH-F7-05) */}
+              <div className="grid grid-cols-2 gap-3 bg-[#0C0E12] p-3 rounded border border-[#1E293B]">
+                <div className="space-y-1">
+                  <label className="text-[9px] font-mono font-bold text-emerald-400 uppercase block">Questões Certas (Opcional)</label>
+                  <input 
+                    type="number" 
+                    min="0"
+                    value={numAcertos}
+                    onChange={(e) => setNumAcertos(Math.max(0, parseInt(e.target.value) || 0))}
+                    className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-1.5 text-base sm:text-xs text-center font-bold font-mono text-emerald-400 focus:border-[#C5A059] outline-none"
+                  />
                 </div>
-              )}
+                <div className="space-y-1">
+                  <label className="text-[9px] font-mono font-bold text-rose-400 uppercase block">Questões Erradas (Opcional)</label>
+                  <input 
+                    type="number" 
+                    min="0"
+                    value={numErros}
+                    onChange={(e) => setNumErros(Math.max(0, parseInt(e.target.value) || 0))}
+                    className="w-full bg-[#1E293B] border border-[#2D3748] rounded p-1.5 text-base sm:text-xs text-center font-bold font-mono text-rose-400 focus:border-[#C5A059] outline-none"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2.5 bg-[#0C0E12] p-3 rounded border border-[#1E293B] cursor-pointer hover:border-[#C5A059]/40 transition-colors">
+                <input
+                  type="checkbox"
+                  checked={concluirAulaLog}
+                  onChange={(e) => setConcluirAulaLog(e.target.checked)}
+                  className="rounded border-[#2D3748] text-[#C5A059] focus:ring-[#C5A059] bg-[#1E293B]"
+                />
+                <span className="text-xs font-semibold text-white">
+                  Marcar esta aula como <strong className="text-emerald-400">CONCLUÍDA</strong> definitivamente
+                </span>
+              </label>
 
               <div className="bg-[#0C0E12] p-3 text-[10px] text-[#64748B] border border-[#1E293B] rounded font-sans leading-relaxed flex items-start gap-1.5">
                 <Info size={14} className="text-[#C5A059] shrink-0 mt-0.5" />
