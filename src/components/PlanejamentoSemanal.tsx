@@ -722,13 +722,10 @@ export default function PlanejamentoSemanal({
       )}
 
       {/* QUADRO GERAL: CONFIGURAÇÃO DO MODELO DE ESTUDO */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch" id="planning-dashboard-container">
-        
-        {/* PARTE ESQUERDA: CONTROLADORES GERAIS */}
-        <div className="lg:col-span-5 space-y-4" id="planning-inputs-column">
-          
+      <div className="flex flex-col space-y-6 w-full min-w-0" id="planning-dashboard-container">
+
           {/* CARD 1: CARGA HORÁRIA E METAS */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-5 rounded-xl shadow-sm space-y-5" id="card-horaria-config">
+          <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-6 rounded-xl shadow-sm space-y-5" id="card-horaria-config">
             <h2 className="text-sm font-display font-medium text-[#C5A059] border-b border-[#1E293B] pb-3 flex items-center gap-2">
               <Calculator size={18} /> Configure sua Rotina Semanal
             </h2>
@@ -885,122 +882,8 @@ export default function PlanejamentoSemanal({
             </div>
           </div>
 
-          {/* CARD 2: ASSUNTOS, ESCOPO E PESOS DAS MATÉRIAS */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-3.5 sm:p-5 rounded-sm shadow-sm space-y-4" id="card-pesos-config">
-            <h3 className="text-sm font-display font-medium text-[#C5A059] border-b border-[#1E293B] pb-3 flex items-center gap-2">
-              <Sliders size={18} /> Escopo & Peso das Disciplinas
-            </h3>
-
-            {/* Selector de Modo de Divisão */}
-            <div className="space-y-1">
-              <label className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-wider block">Método de Distribuição de Carga:</label>
-              <select
-                value={config.tipoDivisao}
-                onChange={(e: any) => setConfig(prev => ({ ...prev, tipoDivisao: e.target.value }))}
-                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2 text-xs text-[#E2E8F0] outline-none focus:border-[#C5A059] transition-colors"
-              >
-                <option value="igual">Divisão Igualitária (Tempo idêntico para todas)</option>
-                <option value="peso">Por Importância/Peso (Foca mais no que cai mais)</option>
-                <option value="blocos">Por Blocos Fixos (Sessões segmentadas e rotativas)</option>
-              </select>
-            </div>
-
-            {/* Se for Blocos, configurar o tamanho do Bloco */}
-            {config.tipoDivisao === 'blocos' && (
-              <div className="space-y-1 pt-1.5 animate-slide-up">
-                <label className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-wider block">Tamanho fixo de cada Bloco (minutos):</label>
-                <select
-                  value={config.tamanhoBlocoMinutos}
-                  onChange={(e: any) => setConfig(prev => ({ ...prev, tamanhoBlocoMinutos: parseInt(e.target.value) }))}
-                  className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2 text-xs text-[#E2E8F0] outline-none"
-                >
-                  <option value={45}>45 minutos (Sessões rápidas)</option>
-                  <option value={60}>60 minutos (1 hora / padrão de foco)</option>
-                  <option value={90}>90 minutos (1.5 horas / recomendado Estratégia)</option>
-                  <option value={120}>120 minutos (2 horas / simulação de prova)</option>
-                </select>
-              </div>
-            )}
-
-            {/* NOVO: Limite Máximo de Matérias por Dia */}
-            <div className="space-y-1.5 pt-1.5 border-t border-[#1E293B]/60">
-              <div className="flex justify-between items-center">
-                <label className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-wider block">Máximo de Matérias/Dia na Auto-distribuição:</label>
-                <span className="text-[#C5A059] text-xs font-mono font-bold">{config.maxMateriasPorDia || 17} disciplinas</span>
-              </div>
-              <input
-                type="range"
-                min="1"
-                max="17"
-                step="1"
-                value={config.maxMateriasPorDia || 17}
-                onChange={(e) => setConfig(prev => ({ ...prev, maxMateriasPorDia: parseInt(e.target.value) }))}
-                className="w-full h-1 bg-[#0C0E12] rounded-lg appearance-none cursor-pointer accent-[#C5A059]"
-              />
-              <p className="text-[9px] text-[#64748B] leading-normal">
-                Permite focar em poucas matérias ou em até todas as 17 matérias ativas ao mesmo tempo por dia (nem que seja 50 minutos para cada).
-              </p>
-            </div>
-
-            {/* Checkbox de Matérias Ativas com Slides de Pesos */}
-            <div className="space-y-2 pt-2">
-              <div className="flex justify-between text-xs font-semibold text-[#94A3B8]">
-                <span>Selecione as Matérias Ativas:</span>
-                <span>Peso (De 1 a 5)</span>
-              </div>
-
-              <div className="space-y-2 select-none" id="materias-weight-list">
-                {materias.map(m => {
-                  const ativa = config.materiasAtivas.includes(m.id);
-                  const peso = config.pesoMaterias[m.id] || 3;
-                  return (
-                    <div 
-                      key={m.id} 
-                      className={`p-2 rounded border flex flex-col gap-2 transition-all ${ativa ? 'bg-[#0C0E12]/50 border-[#1E293B]' : 'bg-[#0C0E12]/10 border-[#1E293B]/30 opacity-50'}`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <label className="flex items-center space-x-2.5 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={ativa}
-                            onChange={() => toggleMateriaAtiva(m.id)}
-                            className="rounded border-[#1E293B] text-[#C5A059] focus:ring-[#C5A059] bg-[#0C0E12]"
-                          />
-                          <span className="text-[10px] uppercase font-black px-1 py-0.5 rounded text-black font-mono shadow-xs" style={{ backgroundColor: m.cor }}>
-                            {m.sigla}
-                          </span>
-                          <span className="text-xs font-bold text-white max-w-[170px] truncate">{m.nome}</span>
-                        </label>
-
-                        {ativa && (
-                          <div className="flex items-center space-x-1">
-                            {[1, 2, 3, 4, 5].map((estrela) => (
-                              <button
-                                key={estrela}
-                                type="button"
-                                onClick={() => setPesoMateria(m.id, estrela)}
-                                className={`text-[11px] font-bold ${estrela <= peso ? 'text-[#C5A059]' : 'text-[#475569]'} hover:scale-125 transition-transform`}
-                              >
-                                ★
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-          </div>
-        </div>
-
-        {/* PARTE DIREITA: DEMONSTRATIVO DE REPARTIÇÃO & CRONOGRAMA SEMANAL */}
-        <div className="lg:col-span-7 space-y-6" id="planning-results-column">
-          
           {/* CARD 3: REPARTIÇÃO DOS MINUTOS E HORAS — COM EDIÇÃO MANUAL */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded-sm shadow-sm space-y-4" id="card-distribuicao-graficos">
+          <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-6 rounded-xl shadow-sm space-y-4" id="card-distribuicao-graficos">
             <h3 className="text-sm font-display font-medium text-white flex items-center justify-between pb-3 border-b border-[#1E293B]">
               <span className="flex items-center gap-2"><TrendingUp size={18} className="text-[#C5A059]" /> Repartição Matemática do Tempo</span>
               <span className="text-xs text-[#94A3B8] font-mono">{materiasSelecionadas.length} de {materias.length} Ativas</span>
@@ -1161,82 +1044,118 @@ export default function PlanejamentoSemanal({
             )}
           </div>
 
-          {/* CARD 3.5 (AUD-07): COMPARATIVO PLANEJADO × REALIZADO NA SEMANA POR MATÉRIA */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded-sm shadow-sm space-y-4" id="card-comparativo-semanal-materias">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#1E293B]">
-              <h3 className="text-sm font-display font-medium text-white flex items-center gap-2">
-                <CheckCircle2 size={18} className="text-emerald-400" /> Planejado × Realizado na Semana por Matéria
-              </h3>
-              <span className="text-[11px] text-[#94A3B8] font-mono">
-                {comparativoSemanal.inicioSemanaStr.slice(5).split('-').reverse().join('/')} a {comparativoSemanal.fimSemanaStr.slice(5).split('-').reverse().join('/')} •{' '}
-                <strong className="text-emerald-400">{formatarTempo(comparativoSemanal.totalMinutosRealizados)}</strong>
-                {' / '}
-                <strong className="text-white">{formatarTempo(comparativoSemanal.totalMinutosPlanejados)}</strong>
-              </span>
+          {/* CARD 2: ASSUNTOS, ESCOPO E PESOS DAS MATÉRIAS */}
+          <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-6 rounded-xl shadow-sm space-y-4" id="card-pesos-config">
+            <h3 className="text-sm font-display font-medium text-[#C5A059] border-b border-[#1E293B] pb-3 flex items-center gap-2">
+              <Sliders size={18} /> Escopo & Peso das Disciplinas
+            </h3>
+
+            {/* Selector de Modo de Divisão */}
+            <div className="space-y-1">
+              <label className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-wider block">Método de Distribuição de Carga:</label>
+              <select
+                value={config.tipoDivisao}
+                onChange={(e: any) => setConfig(prev => ({ ...prev, tipoDivisao: e.target.value }))}
+                className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2 text-xs text-[#E2E8F0] outline-none focus:border-[#C5A059] transition-colors"
+              >
+                <option value="igual">Divisão Igualitária (Tempo idêntico para todas)</option>
+                <option value="peso">Por Importância/Peso (Foca mais no que cai mais)</option>
+                <option value="blocos">Por Blocos Fixos (Sessões segmentadas e rotativas)</option>
+              </select>
             </div>
 
-            {comparativoSemanal.itens.length > 0 ? (
-              <div className="space-y-2">
-                <div className="grid grid-cols-[minmax(0,1fr)_56px_56px_74px] sm:grid-cols-[minmax(0,1fr)_82px_82px_96px] gap-2 text-[10px] font-mono border-b border-[#1E293B] pb-2 text-[#64748B] uppercase tracking-wider">
-                  <span>Matéria</span>
-                  <span className="text-right">Planejado</span>
-                  <span className="text-right">Realizado</span>
-                  <span className="text-right">Saldo</span>
-                </div>
-
-                <div className="divide-y divide-[#1E293B]/40">
-                  {comparativoSemanal.itens.map(item => {
-                    const atingiuMeta = item.minutosPlanejados > 0 && item.minutosRealizados >= item.minutosPlanejados;
-                    const diffAbs = Math.abs(item.diferencaMinutos);
-                    const barraPct = Math.min(100, item.percentualCumprido);
-                    return (
-                      <div key={item.materiaId} className="py-2 space-y-1.5" id={`row-comparativo-${item.materiaId}`}>
-                        <div className="grid grid-cols-[minmax(0,1fr)_56px_56px_74px] sm:grid-cols-[minmax(0,1fr)_82px_82px_96px] gap-2 items-center text-xs">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: item.cor }} />
-                            <span className="font-bold text-white shrink-0">{item.sigla}</span>
-                            <span className="text-[#94A3B8] text-[11px] truncate">{item.nome}</span>
-                          </div>
-                          <span className="text-right font-mono text-[#CBD5E1] text-[11px] whitespace-nowrap">
-                            {formatarTempo(item.minutosPlanejados)}
-                          </span>
-                          <span className={`text-right font-mono font-bold text-[11px] whitespace-nowrap ${item.minutosRealizados > 0 ? 'text-emerald-400' : 'text-[#64748B]'}`}>
-                            {formatarTempo(item.minutosRealizados)}
-                          </span>
-                          <span className={`text-right font-mono text-[10px] font-bold leading-tight whitespace-nowrap ${
-                            atingiuMeta
-                              ? 'text-emerald-400'
-                              : item.diferencaMinutos < 0
-                                ? 'text-amber-400'
-                                : 'text-[#94A3B8]'
-                          }`}>
-                            {item.diferencaMinutos >= 0 ? '+' : '-'}{formatarTempo(diffAbs)}
-                            <span className="block sm:inline sm:ml-1 text-[9px] sm:text-[10px] opacity-80">({item.percentualCumprido}%)</span>
-                          </span>
-                        </div>
-                        <div className="w-full bg-[#0C0E12] h-1 rounded-full overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all duration-500 ${atingiuMeta ? 'bg-emerald-500' : ''}`}
-                            style={{
-                              width: `${barraPct}%`,
-                              backgroundColor: atingiuMeta ? undefined : item.cor
-                            }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <div className="text-center py-4 text-[#64748B] text-xs">
-                Nenhuma matéria planejada ou estudada nesta semana ainda.
+            {/* Se for Blocos, configurar o tamanho do Bloco */}
+            {config.tipoDivisao === 'blocos' && (
+              <div className="space-y-1 pt-1.5 animate-slide-up">
+                <label className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-wider block">Tamanho fixo de cada Bloco (minutos):</label>
+                <select
+                  value={config.tamanhoBlocoMinutos}
+                  onChange={(e: any) => setConfig(prev => ({ ...prev, tamanhoBlocoMinutos: parseInt(e.target.value) }))}
+                  className="w-full bg-[#0C0E12] border border-[#1E293B] rounded p-2 text-xs text-[#E2E8F0] outline-none"
+                >
+                  <option value={45}>45 minutos (Sessões rápidas)</option>
+                  <option value={60}>60 minutos (1 hora / padrão de foco)</option>
+                  <option value={90}>90 minutos (1.5 horas / recomendado Estratégia)</option>
+                  <option value={120}>120 minutos (2 horas / simulação de prova)</option>
+                </select>
               </div>
             )}
+
+            {/* NOVO: Limite Máximo de Matérias por Dia */}
+            <div className="space-y-1.5 pt-1.5 border-t border-[#1E293B]/60">
+              <div className="flex justify-between items-center">
+                <label className="text-[10px] font-mono font-bold text-[#64748B] uppercase tracking-wider block">Máximo de Matérias/Dia na Auto-distribuição:</label>
+                <span className="text-[#C5A059] text-xs font-mono font-bold">{config.maxMateriasPorDia || 17} disciplinas</span>
+              </div>
+              <input
+                type="range"
+                min="1"
+                max="17"
+                step="1"
+                value={config.maxMateriasPorDia || 17}
+                onChange={(e) => setConfig(prev => ({ ...prev, maxMateriasPorDia: parseInt(e.target.value) }))}
+                className="w-full h-1 bg-[#0C0E12] rounded-lg appearance-none cursor-pointer accent-[#C5A059]"
+              />
+              <p className="text-[9px] text-[#64748B] leading-normal">
+                Permite focar em poucas matérias ou em até todas as 17 matérias ativas ao mesmo tempo por dia (nem que seja 50 minutos para cada).
+              </p>
+            </div>
+
+            {/* Checkbox de Matérias Ativas com Slides de Pesos */}
+            <div className="space-y-2 pt-2">
+              <div className="flex justify-between text-xs font-semibold text-[#94A3B8]">
+                <span>Selecione as Matérias Ativas:</span>
+                <span>Peso (De 1 a 5)</span>
+              </div>
+
+              <div className="space-y-2 select-none" id="materias-weight-list">
+                {materias.map(m => {
+                  const ativa = config.materiasAtivas.includes(m.id);
+                  const peso = config.pesoMaterias[m.id] || 3;
+                  return (
+                    <div 
+                      key={m.id} 
+                      className={`p-2 rounded border flex flex-col gap-2 transition-all ${ativa ? 'bg-[#0C0E12]/50 border-[#1E293B]' : 'bg-[#0C0E12]/10 border-[#1E293B]/30 opacity-50'}`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <label className="flex items-center space-x-2.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={ativa}
+                            onChange={() => toggleMateriaAtiva(m.id)}
+                            className="rounded border-[#1E293B] text-[#C5A059] focus:ring-[#C5A059] bg-[#0C0E12]"
+                          />
+                          <span className="text-[10px] uppercase font-black px-1 py-0.5 rounded text-black font-mono shadow-xs" style={{ backgroundColor: m.cor }}>
+                            {m.sigla}
+                          </span>
+                          <span className="text-xs font-bold text-white max-w-[170px] truncate">{m.nome}</span>
+                        </label>
+
+                        {ativa && (
+                          <div className="flex items-center space-x-1">
+                            {[1, 2, 3, 4, 5].map((estrela) => (
+                              <button
+                                key={estrela}
+                                type="button"
+                                onClick={() => setPesoMateria(m.id, estrela)}
+                                className={`text-[11px] font-bold ${estrela <= peso ? 'text-[#C5A059]' : 'text-[#475569]'} hover:scale-125 transition-transform`}
+                              >
+                                ★
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
           </div>
 
           {/* CARD 4: CRONOGRAMA DE ESCALA DE ESTUDOS DE 7 DIAS */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-5 rounded-sm shadow-sm space-y-4" id="card-cronograma-semanal">
+          <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-6 rounded-xl shadow-sm space-y-4" id="card-cronograma-semanal">
             
             <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 pb-3 border-b border-[#1E293B]">
               <div>
@@ -1521,7 +1440,79 @@ export default function PlanejamentoSemanal({
             </div>
           </div>
 
-        </div>
+          {/* CARD 3.5 (AUD-07): COMPARATIVO PLANEJADO × REALIZADO NA SEMANA POR MATÉRIA */}
+          <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-6 rounded-xl shadow-sm space-y-4" id="card-comparativo-semanal-materias">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#1E293B]">
+              <h3 className="text-sm font-display font-medium text-white flex items-center gap-2">
+                <CheckCircle2 size={18} className="text-emerald-400" /> Planejado × Realizado na Semana por Matéria
+              </h3>
+              <span className="text-[11px] text-[#94A3B8] font-mono">
+                {comparativoSemanal.inicioSemanaStr.slice(5).split('-').reverse().join('/')} a {comparativoSemanal.fimSemanaStr.slice(5).split('-').reverse().join('/')} •{' '}
+                <strong className="text-emerald-400">{formatarTempo(comparativoSemanal.totalMinutosRealizados)}</strong>
+                {' / '}
+                <strong className="text-white">{formatarTempo(comparativoSemanal.totalMinutosPlanejados)}</strong>
+              </span>
+            </div>
+
+            {comparativoSemanal.itens.length > 0 ? (
+              <div className="space-y-2">
+                <div className="grid grid-cols-[minmax(0,1fr)_56px_56px_74px] sm:grid-cols-[minmax(0,1fr)_82px_82px_96px] gap-2 text-[10px] font-mono border-b border-[#1E293B] pb-2 text-[#64748B] uppercase tracking-wider">
+                  <span>Matéria</span>
+                  <span className="text-right">Planejado</span>
+                  <span className="text-right">Realizado</span>
+                  <span className="text-right">Saldo</span>
+                </div>
+
+                <div className="divide-y divide-[#1E293B]/40">
+                  {comparativoSemanal.itens.map(item => {
+                    const atingiuMeta = item.minutosPlanejados > 0 && item.minutosRealizados >= item.minutosPlanejados;
+                    const diffAbs = Math.abs(item.diferencaMinutos);
+                    const barraPct = Math.min(100, item.percentualCumprido);
+                    return (
+                      <div key={item.materiaId} className="py-2 space-y-1.5" id={`row-comparativo-${item.materiaId}`}>
+                        <div className="grid grid-cols-[minmax(0,1fr)_56px_56px_74px] sm:grid-cols-[minmax(0,1fr)_82px_82px_96px] gap-2 items-center text-xs">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: item.cor }} />
+                            <span className="font-bold text-white shrink-0">{item.sigla}</span>
+                            <span className="text-[#94A3B8] text-[11px] truncate">{item.nome}</span>
+                          </div>
+                          <span className="text-right font-mono text-[#CBD5E1] text-[11px] whitespace-nowrap">
+                            {formatarTempo(item.minutosPlanejados)}
+                          </span>
+                          <span className={`text-right font-mono font-bold text-[11px] whitespace-nowrap ${item.minutosRealizados > 0 ? 'text-emerald-400' : 'text-[#64748B]'}`}>
+                            {formatarTempo(item.minutosRealizados)}
+                          </span>
+                          <span className={`text-right font-mono text-[10px] font-bold leading-tight whitespace-nowrap ${
+                            atingiuMeta
+                              ? 'text-emerald-400'
+                              : item.diferencaMinutos < 0
+                                ? 'text-amber-400'
+                                : 'text-[#94A3B8]'
+                          }`}>
+                            {item.diferencaMinutos >= 0 ? '+' : '-'}{formatarTempo(diffAbs)}
+                            <span className="block sm:inline sm:ml-1 text-[9px] sm:text-[10px] opacity-80">({item.percentualCumprido}%)</span>
+                          </span>
+                        </div>
+                        <div className="w-full bg-[#0C0E12] h-1 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${atingiuMeta ? 'bg-emerald-500' : ''}`}
+                            style={{
+                              width: `${barraPct}%`,
+                              backgroundColor: atingiuMeta ? undefined : item.cor
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="text-center py-4 text-[#64748B] text-xs">
+                Nenhuma matéria planejada ou estudada nesta semana ainda.
+              </div>
+            )}
+          </div>
 
       </div>
 
