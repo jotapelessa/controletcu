@@ -1314,7 +1314,7 @@ export default function PlanejamentoSemanal({
 
                     {/* Matérias Listadas no Dia */}
                     {ativo && (
-                      <div className="divide-y divide-[#1E293B]/30 bg-[#0C0E12]/10">
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 p-3.5 bg-[#0C0E12]/20 items-stretch">
                         {materiasDiaIds.length > 0 ? (
                           materiasDiaIds.map(mId => {
                             const mc = materiasComTempo.find(x => x.materia.id === mId);
@@ -1324,17 +1324,19 @@ export default function PlanejamentoSemanal({
                             // Pesquisa da proxima aula real pendente no edital do Estratégia e linha do tempo completa
                             const proximaAula = obterProximaAula(m.id);
                             const tlMat = obterLinhaDoTempoAulas(m, historico);
+                            const limparPrefixoAula = (titulo: string) =>
+                              titulo.replace(/^((?:Aula\s*\d+(?:\.\d+)?)\s*[-–:]\s*)+/i, '').trim() || titulo;
 
                             return (
-                              <div key={m.id} className="p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
+                              <div key={m.id} className="bg-[#0F172A] border border-[#1E293B] rounded-lg p-3.5 h-full flex flex-col justify-between gap-3 text-xs min-w-0">
                                 
                                 {/* Info da Matéria */}
-                                <div className="space-y-1.5 md:max-w-xs xl:max-w-md min-w-0 flex-1">
+                                <div className="space-y-2 min-w-0 flex-1">
                                   <div className="flex flex-wrap items-center gap-2">
                                     <span className="text-[9px] font-mono font-black uppercase px-1.5 py-0.5 rounded text-black shadow-xs" style={{ backgroundColor: m.cor }}>
                                       {m.sigla}
                                     </span>
-                                    <h5 className="font-bold text-white truncate max-w-[165px]">{m.nome}</h5>
+                                    <h5 className="font-bold text-white truncate max-w-[180px]">{m.nome}</h5>
                                     <span className="text-[10px] text-[#C5A059] font-mono font-bold font-sans">
                                       ⏱️ {formatarTempo(obterTempoMateriaNoDia(m.id, diaIdx, materiasDiaIds))}
                                     </span>
@@ -1353,17 +1355,17 @@ export default function PlanejamentoSemanal({
                                     <div className="flex flex-col gap-1 pl-2 border-l-2 border-[#1E293B] text-[10px] font-mono">
                                       <div className="flex items-center gap-1.5 text-slate-400 truncate min-w-0">
                                         <span className="text-emerald-400 font-bold shrink-0">✓ Anterior:</span>
-                                        <span className="truncate" title={tlMat.ultimaAulaEstudada ? `Aula ${tlMat.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} - ${tlMat.ultimaAulaEstudada.aula.titulo}` : 'Nenhuma aula concluída ainda'}>
+                                        <span className="truncate" title={tlMat.ultimaAulaEstudada ? `Aula ${tlMat.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} - ${limparPrefixoAula(tlMat.ultimaAulaEstudada.aula.titulo)}` : 'Nenhuma aula concluída ainda'}>
                                           {tlMat.ultimaAulaEstudada
-                                            ? `Aula ${tlMat.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} (${tlMat.ultimaAulaEstudada.aula.titulo})`
+                                            ? `Aula ${tlMat.ultimaAulaEstudada.aula.numero.toString().padStart(2, '0')} (${limparPrefixoAula(tlMat.ultimaAulaEstudada.aula.titulo)})`
                                             : 'Nenhuma (iniciando da Aula 00)'}
                                         </span>
                                       </div>
 
                                       <div className="flex items-center gap-1.5 text-[#E2E8F0] truncate min-w-0">
                                         <span className="text-[#C5A059] font-bold shrink-0">🎯 Atual:</span>
-                                        <span className="font-sans font-semibold text-white truncate" title={`Aula ${proximaAula.numero.toString().padStart(2, '0')} - ${proximaAula.titulo}`}>
-                                          Aula {proximaAula.numero.toString().padStart(2, '0')} - {proximaAula.titulo}
+                                        <span className="font-sans font-semibold text-white truncate" title={`Aula ${proximaAula.numero.toString().padStart(2, '0')} - ${limparPrefixoAula(proximaAula.titulo)}`}>
+                                          Aula {proximaAula.numero.toString().padStart(2, '0')} - {limparPrefixoAula(proximaAula.titulo)}
                                         </span>
                                         {Array.isArray(proximaAula.topicos) && proximaAula.topicos.length > 0 && (() => {
                                           const totT = proximaAula.topicos.length;
@@ -1379,14 +1381,14 @@ export default function PlanejamentoSemanal({
 
                                       <div className="flex items-center gap-1.5 text-slate-400 truncate min-w-0">
                                         <span className="text-sky-400 font-bold shrink-0">⏭ Próxima:</span>
-                                        <span className="truncate" title={tlMat.proximaAulaFutura ? `Aula ${tlMat.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${tlMat.proximaAulaFutura.titulo}` : 'Última aula da disciplina'}>
+                                        <span className="truncate" title={tlMat.proximaAulaFutura ? `Aula ${tlMat.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${limparPrefixoAula(tlMat.proximaAulaFutura.titulo)}` : 'Última aula da disciplina'}>
                                           {tlMat.proximaAulaFutura
-                                            ? `Aula ${tlMat.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${tlMat.proximaAulaFutura.titulo}`
+                                            ? `Aula ${tlMat.proximaAulaFutura.numero.toString().padStart(2, '0')} - ${limparPrefixoAula(tlMat.proximaAulaFutura.titulo)}`
                                             : 'Última aula do edital nesta matéria'}
                                         </span>
                                       </div>
 
-                                      <div className="flex items-center gap-2 mt-0.5 text-[9px] text-[#64748B]">
+                                      <div className="flex items-center gap-2 mt-0.5 text-[9px] text-[#94A3B8]">
                                         <span className="uppercase text-[8px] bg-[#1E293B] px-1 rounded font-mono font-bold text-[#94A3B8]">{proximaAula.status}</span>
                                         <span>•</span>
                                         <span>{obterMetricasReconciliadasAula(proximaAula, historico).horasEstudadas.toFixed(1)}h acumuladas</span>
@@ -1401,7 +1403,7 @@ export default function PlanejamentoSemanal({
 
                                 {/* Ações rápidas de Estudo */}
                                 {proximaAula && (
-                                  <div className="flex items-center gap-1.5 self-end md:self-center">
+                                  <div className="flex items-center justify-end gap-1.5 mt-auto pt-2 border-t border-[#1E293B]/60">
                                     <button
                                       type="button"
                                       onClick={() => {
