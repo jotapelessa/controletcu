@@ -2155,7 +2155,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, simulado
                           </div>
 
                           {/* Linha do Tempo de Aulas da Matéria (Estudadas Anteriormente -> Aula Atual -> Próximas Futuras) */}
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1 w-full min-w-0" id="active-subject-lesson-timeline">
+                          <div className="flex flex-col gap-3 pt-2 w-full min-w-0" id="active-subject-lesson-timeline">
                             <div className="bg-[#0C0E12] border border-[#1E293B] rounded p-2.5 space-y-1 min-w-0 overflow-hidden">
                               <div className="flex items-center justify-between text-[10px] font-mono">
                                 <span className="text-emerald-400 font-bold uppercase tracking-wider">✓ Aulas Estudadas</span>
