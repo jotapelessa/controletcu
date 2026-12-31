@@ -662,7 +662,7 @@ export default function IADiagnostico({ materias, simulados, historico, ciclo, r
           </div>
 
           {/* GRID BENTO DE CONTEUDO (ROW 2) */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
             
             {/* COLUNA ESQUERDA: DIAGNOSTICO E ALERTAS (7 COLUNAS) */}
             <div className="lg:col-span-7 space-y-6">

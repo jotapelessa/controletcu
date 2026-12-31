@@ -1163,7 +1163,7 @@ export default function EstatisticasDesempenho({
           className="space-y-6"
         >
           {/* CARDS GLOBAIS DE QUESTÕES */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 items-stretch">
             <div className="bg-[#0F172A] border border-[#1E293B] rounded-xl p-4 shadow-sm relative overflow-hidden">
               <div className="absolute top-0 right-0 w-24 h-24 bg-blue-500/5 rounded-full blur-xl pointer-events-none" />
               <span className="text-[10px] text-[#94A3B8] uppercase font-mono tracking-wider block">Total Resolvidas</span>
@@ -1301,7 +1301,7 @@ export default function EstatisticasDesempenho({
                 <AlertTriangle size={16} />
                 Radar de Pontos Fracos (Aulas que precisam de revisão urgente)
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
                 {estatisticasQuestoes.pontosFracos.slice(0, 6).map((pf, idx) => (
                   <div key={idx} className="bg-[#0C0E12] border border-rose-500/20 rounded-lg p-3 flex items-center justify-between gap-2.5">
                     <div className="min-w-0 flex-1">
@@ -1654,7 +1654,7 @@ export default function EstatisticasDesempenho({
           className="space-y-6"
         >
           {/* CARDS GLOBAIS DE AULAS */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 items-stretch">
             <div className="bg-[#0F172A] border border-[#1E293B] rounded-xl p-4 shadow-sm">
               <span className="text-[10px] text-[#94A3B8] uppercase font-mono tracking-wider block">Total de Aulas</span>
               <span className="text-2xl sm:text-3xl font-bold font-mono text-white mt-1 block">

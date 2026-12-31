@@ -722,16 +722,16 @@ export default function PlanejamentoSemanal({
       )}
 
       {/* QUADRO GERAL: CONFIGURAÇÃO DO MODELO DE ESTUDO */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" id="planning-dashboard-container">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch" id="planning-dashboard-container">
         
         {/* PARTE ESQUERDA: CONTROLADORES GERAIS */}
-        <div className="lg:col-span-5 space-y-6" id="planning-inputs-column">
+        <div className="lg:col-span-5 space-y-4" id="planning-inputs-column">
           
           {/* CARD 1: CARGA HORÁRIA E METAS */}
-          <div className="bg-[#0F172A] border border-[#1E293B] p-3.5 sm:p-5 rounded-sm shadow-sm space-y-5" id="card-horaria-config">
-            <h3 className="text-sm font-display font-medium text-[#C5A059] border-b border-[#1E293B] pb-3 flex items-center gap-2">
+          <div className="bg-[#0F172A] border border-[#1E293B] p-4 sm:p-5 rounded-xl shadow-sm space-y-5" id="card-horaria-config">
+            <h2 className="text-sm font-display font-medium text-[#C5A059] border-b border-[#1E293B] pb-3 flex items-center gap-2">
               <Calculator size={18} /> Configure sua Rotina Semanal
-            </h3>
+            </h2>
 
             <div className="space-y-4">
               {/* Seletor de Tipo de Meta */}

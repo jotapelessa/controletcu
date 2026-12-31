@@ -568,7 +568,7 @@ Retorne o JSON conforme a estrutura abaixo:
         <div className="flex items-start gap-3 text-[#C5A059]">
           <Sparkles size={20} className="shrink-0 mt-0.5 animate-pulse" />
           <div>
-            <h4 className="text-sm font-bold font-display uppercase tracking-wider text-white">Análise de Edital com IA</h4>
+            <h2 className="text-sm font-bold font-display uppercase tracking-wider text-white">Análise de Edital com IA</h2>
             <p className="text-[11px] text-[#94A3B8] leading-relaxed mt-1">
               Faça o upload do seu edital em PDF ou cole o texto do Conteúdo Programático no campo de texto abaixo. A Inteligência Artificial fará a extração, analisará o conteúdo e apresentará uma visualização organizada do edital, sugerindo a estruturação de disciplinas e a distribuição da prova.
             </p>
@@ -808,7 +808,7 @@ Retorne o JSON conforme a estrutura abaixo:
             </div>
 
             {/* Top Summary Cards */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 items-stretch">
               <div className="bg-[#161B26] border border-[#2D3748] rounded-xl p-3 flex flex-col gap-1">
                 <span className="text-[9px] font-mono font-bold text-[#64748B] uppercase tracking-wider">Total Disciplinas</span>
                 <span className="text-xl font-display font-bold text-white">{extractedEdital.materias_planejador?.length || 0}</span>

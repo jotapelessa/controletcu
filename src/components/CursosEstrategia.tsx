@@ -615,7 +615,7 @@ export default function CursosEstrategia({ materias, onAtualizarAula, onSalvarMa
                       {m.sigla}
                     </span>
                     <div className="min-w-0">
-                      <h4 className="text-sm sm:text-base font-display font-medium text-white truncate">{m.nome}</h4>
+                      <h3 className="text-sm sm:text-base font-display font-medium text-white truncate">{m.nome}</h3>
                       <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs text-[#94A3B8] mt-0.5 sm:mt-1">
                         <span>Aulas concluídas: <strong className="text-white">{aulasConcluidas}/{totalAulasExibidas}</strong></span>
                         <span className="hidden sm:inline">•</span>

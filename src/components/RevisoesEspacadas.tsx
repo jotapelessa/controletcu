@@ -291,7 +291,7 @@ export default function RevisoesEspacadas({ materias, revisoes, onSalvarRevisoes
       <div className="bg-gradient-to-r from-[#0F172A] via-[#131E35] to-[#0F172A] border border-[#1E293B] rounded-xl p-4 sm:p-5 shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <h3 className="text-base font-bold text-white font-display">Metodologia de Revisão</h3>
+            <h2 className="text-base font-bold text-white font-display">Metodologia de Revisão</h2>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#C5A059]/20 text-[#C5A059] border border-[#C5A059]/30 font-bold uppercase">
               {modoRevisao === 'ciclo_disciplina' ? 'Método TCU (Edital Fechado)' : 'SRS Ebbinghaus (24h/7d/30d)'}
             </span>
@@ -341,7 +341,7 @@ export default function RevisoesEspacadas({ materias, revisoes, onSalvarRevisoes
             </span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 items-stretch">
             {progressoDisciplinas.map(pd => (
               <div
                 key={pd.materia.id}

@@ -1612,7 +1612,7 @@ TOM E ABORDAGEM: Rigoroso, pericial, fidedigno ao enunciado e pedagógico. Nunca
           {correcaoEstruturada ? (
             <>
               {/* COCKPIT DE CORREÇÃO ESTRUTURADA EM ABAS (Apenas Tela) */}
-              <div className="screen-only-cockpit print:hidden grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="screen-only-cockpit print:hidden grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
               
               {/* COLUNA ESQUERDA: CIRCULAR PROGRESS + METADATA */}
               <div className="lg:col-span-4 bg-[#0F172A] border border-[#1E293B] rounded p-5 space-y-5">

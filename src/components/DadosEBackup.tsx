@@ -807,7 +807,7 @@ export default function DadosEBackup({
       )}
 
       {/* GRID DE FUNCIONALIDADES */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
         
         {/* COLUNA ESQUERDA: NUVEM SUPABASE & BACKUP GITHUB (7 COLUNAS) */}
         <div className="lg:col-span-7 space-y-6">

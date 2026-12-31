@@ -494,16 +494,16 @@ export default function DashboardStats({
           </div>
 
           <div className="mt-4">
-            <h1 className="text-xl font-display font-bold text-white tracking-tight flex items-center gap-2.5">
+            <h2 className="text-xl font-display font-bold text-white tracking-tight flex items-center gap-2.5">
               <RotateCcw size={22} className="text-[#C5A059]" /> Histórico & Controle de Ciclos Completo
-            </h1>
+            </h2>
             <p className="text-xs text-[#94A3B8] max-w-3xl mt-1 leading-relaxed">
               Analise de forma agregada a evolução dos seus ciclos semanais do TCU. Controle o aproveitamento de questões por bloco, rastreie o cumprimento do edital por matéria e confira cada sessão retroativamente de forma sincronizada com o material Estratégia.
             </p>
           </div>
 
           {/* GRID DE STATS RESUMIDAS */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-4 mt-6">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 items-stretch mt-6">
             <div className="bg-[#0C0E12] border border-[#1E293B] p-2.5 sm:p-4 rounded text-center">
               <span className="text-[9px] sm:text-[10px] text-[#64748B] uppercase tracking-wider block font-mono">Sessões Realizadas</span>
               <span className="text-xs sm:text-sm font-bold text-white font-mono mt-1 block">{totalGeralCiclosSessoes} blocos</span>

@@ -1969,7 +1969,7 @@ export default function CicloEstudoSeccao({ materias, ciclo, historico, simulado
       {/* RENDER SUB ABA 1: FOCO ATIVO & CRONÔMETRO + GABARITO EM TEMPO REAL INTEGRADO */}
       {subAba === 'timer' && (
         <div className="space-y-4 sm:space-y-6 animate-editorial-node w-full min-w-0 overflow-hidden">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 lg:gap-6 w-full min-w-0 overflow-hidden" id="timer-mode-layout">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-stretch w-full min-w-0 overflow-hidden" id="timer-mode-layout">
             
             {/* Seção Principal (Bento Col: Trigger Card de Foco & Cronômetro ao Vivo) */}
             <div className="lg:col-span-2 flex flex-col w-full min-w-0 overflow-hidden">
